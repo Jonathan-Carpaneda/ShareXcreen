@@ -4,10 +4,9 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../../assets/sharexcreen.ico");
-        res.set("ProductName", "Instalador ShareXcreen");
-        res.set("FileDescription", "Instalador Oficial do ShareXcreen");
-        res.set("OriginalFilename", "ShareXcreen-Setup.exe");
+        res.set("ProductName", "ShareXcreen Setup & Updater");
+        res.set("FileDescription", "Instalador, Atualizador e Desinstalador do ShareXcreen");
         res.compile()
-            .expect("Falha ao embutir recurso de ícone Windows em ShareXcreen-Setup.exe");
+            .expect("Falha ao embutir recurso de ícone Windows em sxc-installer");
     }
 }

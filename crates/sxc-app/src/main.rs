@@ -6,6 +6,7 @@ mod motion;
 mod session_store;
 mod tray;
 mod ui;
+mod updater;
 mod widgets;
 
 use anyhow::Result;

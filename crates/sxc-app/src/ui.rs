@@ -31,7 +31,13 @@ use crate::motion::{paint_sparkline, SparklineHistory, Spring, ToastKind, ToastS
 use crate::session_store::{
     clear_dpapi_secret, default_session_path, load_dpapi_secret, save_dpapi_secret,
 };
-use crate::tray::{bring_hwnd_to_front, find_current_thread_main_hwnd, SystemTray, TrayStatus};
+use crate::tray::{
+    acquire_app_single_instance, bring_hwnd_to_front, find_current_thread_main_hwnd,
+    signal_existing_instance_to_restore, SingleInstanceOutcome, SystemTray, TrayStatus,
+};
+use crate::updater::{
+    launch_updater_exe, spawn_update_check, AvailableUpdate, CURRENT_VERSION,
+};
 use crate::widgets::{
     browser_stream_tab, glass_card, hero_action_button, ios_toggle, paint_avatar_circle,
     paint_dynamic_toast, paint_speaker_icon, paint_viewer_idle_hero, paint_watchers_overlay,
@@ -164,6 +170,14 @@ struct ViewerTabState {
 }
 
 pub fn launch_gui() -> Result<()> {
+    let _instance_guard = match acquire_app_single_instance() {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        SingleInstanceOutcome::AlreadyRunning => {
+            signal_existing_instance_to_restore();
+            return Ok(());
+        }
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(generate_app_icon())
@@ -267,6 +281,10 @@ struct ShareXcreenApp {
     profile_popover_spring: Spring,
     profile_avatar_rect: Option<egui::Rect>,
     profile_popover_rect: Option<egui::Rect>,
+    update_check_rx: Option<std::sync::mpsc::Receiver<Option<AvailableUpdate>>>,
+    available_update: Option<AvailableUpdate>,
+    update_banner_dismissed: bool,
+    update_banner_spring: Spring,
 }
 
 impl Drop for ShareXcreenApp {
@@ -336,6 +354,7 @@ impl ShareXcreenApp {
         intro_spring.set_target(1.0);
         let minimize_to_tray = account.minimize_to_tray;
         let tray = SystemTray::start(cc.egui_ctx.clone(), minimize_to_tray);
+        let update_check_rx = Some(spawn_update_check(cc.egui_ctx.clone()));
 
         Self {
             rt: Some(rt),
@@ -409,6 +428,10 @@ impl ShareXcreenApp {
             profile_popover_spring: Spring::snappy(0.0),
             profile_avatar_rect: None,
             profile_popover_rect: None,
+            update_check_rx,
+            available_update: None,
+            update_banner_dismissed: false,
+            update_banner_spring: Spring::snappy(0.0),
         }
     }
 
@@ -528,6 +551,10 @@ impl ShareXcreenApp {
         self.profile_popover_spring
             .set_target(if self.show_profile_popover { 1.0 } else { 0.0 });
         self.profile_popover_spring.step(dt);
+        let show_update_banner = self.available_update.is_some() && !self.update_banner_dismissed;
+        self.update_banner_spring
+            .set_target(if show_update_banner { 1.0 } else { 0.0 });
+        self.update_banner_spring.step(dt);
         self.viewer_hud_spring.step(dt);
         self.host_cta_spring.step(dt);
         self.viewer_cta_spring.step(dt);
@@ -3357,6 +3384,133 @@ impl ShareXcreenApp {
         }
     }
 
+    fn poll_update_check(&mut self) {
+        let Some(rx) = self.update_check_rx.as_ref() else {
+            return;
+        };
+        if let Ok(result) = rx.try_recv() {
+            if let Some(upd) = result {
+                self.available_update = Some(upd);
+                self.update_banner_dismissed = false;
+            }
+            self.update_check_rx = None;
+        }
+    }
+
+    fn render_update_banner(&mut self, ctx: &egui::Context, time: f64, theme: &Theme) {
+        let Some(upd) = self.available_update.clone() else {
+            return;
+        };
+        let p = self.update_banner_spring.value.clamp(0.0, 1.0);
+        if p <= 0.02 {
+            return;
+        }
+
+        let mut start_update_tag: Option<String> = None;
+        let mut dismiss_now = false;
+
+        egui::TopBottomPanel::top("update_banner")
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 2)))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(p);
+                let frame = egui::Frame::NONE
+                    .fill(theme.surface_elevated)
+                    .stroke(Stroke::new(1.0_f32, theme.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(12, 7));
+
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let breath = ((time * 3.4).sin() * 0.5 + 0.5) as f32;
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_r.center(),
+                            3.5 + breath * 1.1,
+                            LIVE_GREEN,
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Nova atualização disponível: v{}  (atual: v{CURRENT_VERSION})",
+                                upd.version
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(theme.text_primary),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (x_rect, x_resp) =
+                                ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                            if x_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter().circle_filled(
+                                    x_rect.center(),
+                                    11.0,
+                                    theme.well,
+                                );
+                            }
+                            let x_col = if x_resp.hovered() {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            };
+                            let c = x_rect.center();
+                            ui.painter().line_segment(
+                                [Pos2::new(c.x - 4.0, c.y - 4.0), Pos2::new(c.x + 4.0, c.y + 4.0)],
+                                Stroke::new(1.5_f32, x_col),
+                            );
+                            ui.painter().line_segment(
+                                [Pos2::new(c.x + 4.0, c.y - 4.0), Pos2::new(c.x - 4.0, c.y + 4.0)],
+                                Stroke::new(1.5_f32, x_col),
+                            );
+                            if x_resp
+                                .on_hover_text("Dispensar atualização por agora")
+                                .clicked()
+                            {
+                                dismiss_now = true;
+                            }
+
+                            ui.add_space(6.0);
+                            let upd_btn = egui::Button::new(
+                                egui::RichText::new("Atualizar agora")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme.accent_fg),
+                            )
+                            .fill(theme.accent)
+                            .corner_radius(CornerRadius::same(10));
+                            let upd_resp = ui.add_sized([122.0, 26.0], upd_btn);
+                            if upd_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if upd_resp.clicked() {
+                                start_update_tag = Some(upd.tag.clone());
+                            }
+                        });
+                    });
+                });
+            });
+
+        if dismiss_now {
+            self.update_banner_dismissed = true;
+        } else if let Some(tag) = start_update_tag {
+            match launch_updater_exe(&tag) {
+                Ok(()) => {
+                    self.finish_exit();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(err) => {
+                    self.toast.show(
+                        format!("Não foi possível abrir o Updater: {err}"),
+                        ToastKind::Warning,
+                        3.5,
+                    );
+                }
+            }
+        }
+    }
+
     fn current_tray_status(&self) -> TrayStatus {
         TrayStatus {
             is_hosting: self.host_session.is_some(),
@@ -3438,6 +3592,7 @@ impl eframe::App for ShareXcreenApp {
 
         self.poll_host_events();
         self.poll_viewer_events(ctx);
+        self.poll_update_check();
 
         let in_fullscreen = self.viewer_fullscreen && matches!(self.tab, AppTab::WatchStream(_));
         let screen = ctx.screen_rect();
@@ -3459,6 +3614,7 @@ impl eframe::App for ShareXcreenApp {
             || !self.discord_toggle_spring.is_settled()
             || !self.tray_toggle_spring.is_settled()
             || !self.profile_popover_spring.is_settled()
+            || !self.update_banner_spring.is_settled()
             || !self.host_cta_spring.is_settled()
             || !self.viewer_cta_spring.is_settled()
             || !self.viewer_hud_spring.is_settled();
@@ -3477,6 +3633,11 @@ impl eframe::App for ShareXcreenApp {
                 .show(ctx, |ui| {
                     self.render_top_header(ui, ctx, time, &theme);
                 });
+            if (self.available_update.is_some() && !self.update_banner_dismissed)
+                || self.update_banner_spring.value > 0.02
+            {
+                self.render_update_banner(ctx, time, &theme);
+            }
         }
 
         let in_stream_theater = matches!(self.tab, AppTab::WatchStream(_));

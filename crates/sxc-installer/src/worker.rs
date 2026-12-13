@@ -5,11 +5,13 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 use crate::windows_ops::{
     cargo_bin_dir, create_shortcut, desktop_shortcut_path, github_zip_url, has_git,
-    register_uninstall_entry, resolve_cargo_path, set_autostart, start_menu_shortcut_path,
-    APP_VERSION, CREATE_NO_WINDOW,
+    read_workspace_version_from_cargo_toml, register_uninstall_entry,
+    request_running_sharexcreen_exit, resolve_cargo_path, set_autostart, start_menu_shortcut_path,
+    wait_for_process_exit, APP_VERSION, CREATE_NO_WINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -22,6 +24,9 @@ pub struct InstallOptions {
     pub start_with_windows: bool,
     pub auto_install_rust: bool,
     pub clean_build_cache: bool,
+    pub is_update: bool,
+    pub wait_pid: Option<u32>,
+    pub target_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,14 +40,19 @@ pub enum InstallStage {
 }
 
 impl InstallStage {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::CheckingTools => "Verificando ambiente de compilação (Rust / Git)...",
-            Self::DownloadingSource => "Baixando código-fonte oficial do GitHub...",
-            Self::CompilingApp => "Compilando ShareXcreen nativamente em modo Release...",
-            Self::InstallingFiles => "Instalando executáveis e preparando desinstalador...",
-            Self::RegisteringWindows => "Criando atalhos e registrando no Windows...",
-            Self::Done => "Instalação concluída com sucesso!",
+    pub fn label(self, is_update: bool) -> &'static str {
+        match (self, is_update) {
+            (Self::CheckingTools, true) => "Preparando atualização e encerrando instância ativa...",
+            (Self::CheckingTools, false) => "Verificando ambiente de compilação (Rust / Git)...",
+            (Self::DownloadingSource, true) => "Baixando versão mais recente do GitHub...",
+            (Self::DownloadingSource, false) => "Baixando código-fonte oficial do GitHub...",
+            (Self::CompilingApp, _) => "Compilando ShareXcreen nativamente em modo Release...",
+            (Self::InstallingFiles, true) => "Substituindo executável mantendo seus dados...",
+            (Self::InstallingFiles, false) => "Instalando executáveis, Updater e desinstalador...",
+            (Self::RegisteringWindows, true) => "Atualizando versão registrada no Windows...",
+            (Self::RegisteringWindows, false) => "Criando atalhos e registrando no Windows...",
+            (Self::Done, true) => "ShareXcreen atualizado com sucesso!",
+            (Self::Done, false) => "Instalação concluída com sucesso!",
         }
     }
 }
@@ -76,6 +86,28 @@ pub fn spawn_install_worker(
     rx
 }
 
+fn copy_with_retry(src: &Path, dst: &Path) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..24 {
+        match std::fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt == 2 {
+                    request_running_sharexcreen_exit();
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    Err(last_err.unwrap()).with_context(|| {
+        format!(
+            "Falha ao copiar executável para {} (feche o ShareXcreen e tente novamente).",
+            dst.display()
+        )
+    })
+}
+
 fn run_install(
     opts: &InstallOptions,
     tx: &Sender<InstallEvent>,
@@ -88,9 +120,23 @@ fn run_install(
         )
     })?;
 
-    // 1. Check / install Rust toolchain
+    // 1. Wait on closing app (if updating) & check/install Rust toolchain
     emit(tx, ctx, InstallEvent::Stage(InstallStage::CheckingTools));
-    emit(tx, ctx, InstallEvent::Progress(0.06));
+    emit(tx, ctx, InstallEvent::Progress(0.05));
+    if opts.is_update {
+        if let Some(pid) = opts.wait_pid {
+            emit(
+                tx,
+                ctx,
+                InstallEvent::Log(format!("Aguardando processo PID {pid} encerrar...")),
+            );
+            wait_for_process_exit(pid, 6000);
+        } else {
+            request_running_sharexcreen_exit();
+            std::thread::sleep(Duration::from_millis(450));
+        }
+    }
+
     let cargo_exe = ensure_cargo(opts, tx, ctx)?;
     emit(
         tx,
@@ -99,22 +145,32 @@ fn run_install(
     );
     emit(tx, ctx, InstallEvent::Progress(0.14));
 
-    // 2. Download source code from GitHub
+    // 2. Download / update source code from GitHub
     emit(tx, ctx, InstallEvent::Stage(InstallStage::DownloadingSource));
     let src_dir = fetch_github_source(&opts.repo_url, &opts.install_dir, tx, ctx)?;
+    let detected_version = read_workspace_version_from_cargo_toml(&src_dir)
+        .or_else(|| {
+            opts.target_version
+                .as_deref()
+                .map(|v| v.trim_start_matches(['v', 'V']).to_string())
+        })
+        .unwrap_or_else(|| APP_VERSION.to_string());
+    emit(
+        tx,
+        ctx,
+        InstallEvent::Log(format!("Versão do código-fonte obtida: v{detected_version}")),
+    );
     emit(tx, ctx, InstallEvent::Progress(0.28));
 
-    // 3. Build sharexcreen.exe in release mode
+    // 3. Build sharexcreen.exe (and Updater.exe during fresh install)
     emit(tx, ctx, InstallEvent::Stage(InstallStage::CompilingApp));
-    build_release_binary(&cargo_exe, &src_dir, tx, ctx)?;
+    build_release_binaries(&cargo_exe, &src_dir, !opts.is_update, tx, ctx)?;
     emit(tx, ctx, InstallEvent::Progress(0.86));
 
     // 4. Copy binaries & clean temporary build cache
     emit(tx, ctx, InstallEvent::Stage(InstallStage::InstallingFiles));
-    let built_exe = src_dir
-        .join("target")
-        .join("release")
-        .join("sharexcreen.exe");
+    let release_dir = src_dir.join("target").join("release");
+    let built_exe = release_dir.join("sharexcreen.exe");
     if !built_exe.is_file() {
         anyhow::bail!(
             "A compilação terminou sem gerar o executável em {}",
@@ -123,12 +179,7 @@ fn run_install(
     }
 
     let installed_exe = opts.install_dir.join("sharexcreen.exe");
-    std::fs::copy(&built_exe, &installed_exe).with_context(|| {
-        format!(
-            "Falha ao copiar executável para {} (verifique se o ShareXcreen não está aberto).",
-            installed_exe.display()
-        )
-    })?;
+    copy_with_retry(&built_exe, &installed_exe)?;
     emit(
         tx,
         ctx,
@@ -136,9 +187,20 @@ fn run_install(
     );
 
     let uninstaller_exe = opts.install_dir.join("Uninstall-ShareXcreen.exe");
-    if let Ok(self_exe) = std::env::current_exe() {
-        if self_exe != uninstaller_exe {
-            let _ = std::fs::copy(&self_exe, &uninstaller_exe);
+    let updater_exe = opts.install_dir.join("Updater.exe");
+    if !opts.is_update {
+        let built_updater = release_dir.join("Updater.exe");
+        if built_updater.is_file() {
+            let _ = std::fs::copy(&built_updater, &updater_exe);
+        } else if let Ok(self_exe) = std::env::current_exe() {
+            if self_exe != updater_exe {
+                let _ = std::fs::copy(&self_exe, &updater_exe);
+            }
+        }
+        if let Ok(self_exe) = std::env::current_exe() {
+            if self_exe != uninstaller_exe {
+                let _ = std::fs::copy(&self_exe, &uninstaller_exe);
+            }
         }
     }
 
@@ -157,55 +219,65 @@ fn run_install(
 
     // 5. Shortcuts, Uninstall registry & Autostart
     emit(tx, ctx, InstallEvent::Stage(InstallStage::RegisteringWindows));
-    if opts.create_desktop_shortcut {
-        if let Some(lnk) = desktop_shortcut_path() {
-            create_shortcut(
-                &lnk,
-                &installed_exe,
-                &opts.install_dir,
-                "ShareXcreen — Compartilhamento de Tela e Áudio P2P",
-            )?;
+    if !opts.is_update {
+        if opts.create_desktop_shortcut {
+            if let Some(lnk) = desktop_shortcut_path() {
+                create_shortcut(
+                    &lnk,
+                    &installed_exe,
+                    &opts.install_dir,
+                    "ShareXcreen — Compartilhamento de Tela e Áudio P2P",
+                )?;
+                emit(
+                    tx,
+                    ctx,
+                    InstallEvent::Log(format!("Atalho criado na Área de Trabalho: {}", lnk.display())),
+                );
+            }
+        }
+        if opts.create_start_menu_shortcut {
+            if let Some(lnk) = start_menu_shortcut_path() {
+                create_shortcut(
+                    &lnk,
+                    &installed_exe,
+                    &opts.install_dir,
+                    "ShareXcreen — Compartilhamento de Tela e Áudio P2P",
+                )?;
+                emit(
+                    tx,
+                    ctx,
+                    InstallEvent::Log(format!("Atalho criado no Menu Iniciar: {}", lnk.display())),
+                );
+            }
+        }
+        if opts.start_with_windows {
+            set_autostart(true, &installed_exe)?;
             emit(
                 tx,
                 ctx,
-                InstallEvent::Log(format!("Atalho criado na Área de Trabalho: {}", lnk.display())),
+                InstallEvent::Log("Inicialização automática com o Windows ativada.".to_string()),
             );
         }
     }
-    if opts.create_start_menu_shortcut {
-        if let Some(lnk) = start_menu_shortcut_path() {
-            create_shortcut(
-                &lnk,
-                &installed_exe,
-                &opts.install_dir,
-                "ShareXcreen — Compartilhamento de Tela e Áudio P2P",
-            )?;
-            emit(
-                tx,
-                ctx,
-                InstallEvent::Log(format!("Atalho criado no Menu Iniciar: {}", lnk.display())),
-            );
-        }
-    }
-    if opts.register_windows_uninstall {
+
+    if opts.register_windows_uninstall || opts.is_update {
         let uninst = if uninstaller_exe.is_file() {
             &uninstaller_exe
         } else {
             &installed_exe
         };
-        register_uninstall_entry(&opts.install_dir, &installed_exe, uninst, APP_VERSION)?;
-        emit(
-            tx,
-            ctx,
-            InstallEvent::Log("Registrado em Aplicativos Instalados do Windows.".to_string()),
+        let _ = register_uninstall_entry(
+            &opts.install_dir,
+            &installed_exe,
+            uninst,
+            &detected_version,
         );
-    }
-    if opts.start_with_windows {
-        set_autostart(true, &installed_exe)?;
         emit(
             tx,
             ctx,
-            InstallEvent::Log("Inicialização automática com o Windows ativada.".to_string()),
+            InstallEvent::Log(format!(
+                "Registro do Windows atualizado para v{detected_version}."
+            )),
         );
     }
 
@@ -238,7 +310,9 @@ fn ensure_cargo(
     emit(
         tx,
         ctx,
-        InstallEvent::Log("Rust não encontrado. Baixando instalador oficial (rustup-init.exe)...".to_string()),
+        InstallEvent::Log(
+            "Rust não encontrado. Baixando instalador oficial (rustup-init.exe)...".to_string(),
+        ),
     );
     let init_exe = std::env::temp_dir().join("sxc-rustup-init.exe");
     let dl = Command::new("curl.exe")
@@ -261,7 +335,9 @@ fn ensure_cargo(
     emit(
         tx,
         ctx,
-        InstallEvent::Log("Instalando toolchain Rust stable (pode levar ~1 minuto)...".to_string()),
+        InstallEvent::Log(
+            "Instalando toolchain Rust stable (pode levar ~1 minuto)...".to_string(),
+        ),
     );
     emit(tx, ctx, InstallEvent::Progress(0.10));
 
@@ -297,13 +373,27 @@ fn fetch_github_source(
                 InstallEvent::Log("Atualizando repositório local via git fetch...".to_string()),
             );
             let fetch_ok = Command::new("git")
-                .args(["-C", &src_dir.to_string_lossy(), "fetch", "--depth", "1", "origin", "main"])
+                .args([
+                    "-C",
+                    &src_dir.to_string_lossy(),
+                    "fetch",
+                    "--depth",
+                    "1",
+                    "origin",
+                    "main",
+                ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .is_ok_and(|s| s.success());
             let reset_ok = fetch_ok
                 && Command::new("git")
-                    .args(["-C", &src_dir.to_string_lossy(), "reset", "--hard", "origin/main"])
+                    .args([
+                        "-C",
+                        &src_dir.to_string_lossy(),
+                        "reset",
+                        "--hard",
+                        "origin/main",
+                    ])
                     .creation_flags(CREATE_NO_WINDOW)
                     .status()
                     .is_ok_and(|s| s.success());
@@ -337,7 +427,9 @@ fn fetch_github_source(
         emit(
             tx,
             ctx,
-            InstallEvent::Log("git clone falhou; tentando download direto em ZIP do GitHub...".to_string()),
+            InstallEvent::Log(
+                "git clone falhou; tentando download direto em ZIP do GitHub...".to_string(),
+            ),
         );
         let _ = std::fs::remove_dir_all(&src_dir);
     }
@@ -349,7 +441,11 @@ fn fetch_github_source(
     let _ = std::fs::remove_dir_all(&src_dir);
     std::fs::create_dir_all(&extract_tmp)?;
 
-    emit(tx, ctx, InstallEvent::Log(format!("Baixando {zip_url} ...")));
+    emit(
+        tx,
+        ctx,
+        InstallEvent::Log(format!("Baixando {zip_url} ...")),
+    );
     let dl = Command::new("curl.exe")
         .args(["-fsSL", &zip_url, "-o", &zip_path.to_string_lossy()])
         .creation_flags(CREATE_NO_WINDOW)
@@ -362,7 +458,11 @@ fn fetch_github_source(
         );
     }
 
-    emit(tx, ctx, InstallEvent::Log("Extraindo código-fonte...".to_string()));
+    emit(
+        tx,
+        ctx,
+        InstallEvent::Log("Extraindo código-fonte...".to_string()),
+    );
     let tar_out = Command::new("tar.exe")
         .args([
             "-xf",
@@ -402,20 +502,25 @@ fn locate_cargo_root(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn build_release_binary(
+fn build_release_binaries(
     cargo_exe: &Path,
     src_dir: &Path,
+    include_updater: bool,
     tx: &Sender<InstallEvent>,
     ctx: &egui::Context,
 ) -> Result<()> {
+    let mut args = vec!["build", "--release", "--bin", "sharexcreen"];
+    if include_updater && src_dir.join("crates").join("sxc-installer").join("src").join("updater_bin.rs").is_file() {
+        args.extend(["--bin", "Updater"]);
+    }
     emit(
         tx,
         ctx,
-        InstallEvent::Log("Executando: cargo build --release --bin sharexcreen".to_string()),
+        InstallEvent::Log(format!("Executando: cargo {}", args.join(" "))),
     );
 
     let mut cmd = Command::new(cargo_exe);
-    cmd.args(["build", "--release", "--bin", "sharexcreen"])
+    cmd.args(&args)
         .current_dir(src_dir)
         .env("CARGO_TERM_COLOR", "never")
         .stdout(Stdio::piped())
@@ -452,7 +557,9 @@ fn build_release_binary(
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.contains("link.exe` not found") || trimmed.contains("MSVC") && trimmed.contains("not found") {
+            if trimmed.contains("link.exe` not found")
+                || (trimmed.contains("MSVC") && trimmed.contains("not found"))
+            {
                 saw_msvc_error = true;
             }
             if trimmed.starts_with("Compiling ") {
@@ -470,7 +577,9 @@ fn build_release_binary(
         let _ = h.join();
     }
 
-    let status = child.wait().context("Falha ao aguardar término do cargo build")?;
+    let status = child
+        .wait()
+        .context("Falha ao aguardar término do cargo build")?;
     if !status.success() {
         if saw_msvc_error {
             anyhow::bail!(

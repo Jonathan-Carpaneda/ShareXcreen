@@ -5,8 +5,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
@@ -15,10 +15,14 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{
     FileOpenDialog, FOLDERID_Desktop, FOLDERID_Programs, IFileOpenDialog, IShellLinkW,
     SHGetKnownFolderPath, ShellLink, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KNOWN_FOLDER_FLAG,
     SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, FindWindowW, PostMessageW, HWND_MESSAGE, WM_APP, WM_CLOSE,
 };
 
 pub const DEFAULT_REPO_URL: &str = "https://github.com/Jonathan-Carpaneda/ShareXcreen";
@@ -95,6 +99,65 @@ pub fn has_git() -> bool {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, timeout_ms);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+pub fn request_running_sharexcreen_exit() {
+    const WM_TRAY_FORCE_QUIT: u32 = WM_APP + 7;
+    unsafe {
+        if let Ok(tray_hwnd) = FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            w!("ShareXcreenTrayWindowClass"),
+            PCWSTR::null(),
+        ) {
+            if !tray_hwnd.is_invalid() {
+                let _ = PostMessageW(Some(tray_hwnd), WM_TRAY_FORCE_QUIT, Default::default(), Default::default());
+            }
+        }
+        if let Ok(main_hwnd) = FindWindowW(
+            PCWSTR::null(),
+            w!("ShareXcreen — P2P Screen & Audio"),
+        ) {
+            if !main_hwnd.is_invalid() {
+                let _ = PostMessageW(Some(main_hwnd), WM_CLOSE, Default::default(), Default::default());
+            }
+        }
+    }
+}
+
+pub fn read_workspace_version_from_cargo_toml(src_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(src_dir.join("Cargo.toml")).ok()?;
+    let mut in_pkg = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_pkg = t == "[workspace.package]";
+            continue;
+        }
+        if in_pkg {
+            if let Some(rest) = t.strip_prefix("version") {
+                if let Some((_, val)) = rest.split_once('=') {
+                    let clean = val.trim().trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
@@ -301,6 +364,10 @@ pub fn uninstall_sharexcreen(install_dir: &Path, remove_user_data: bool) -> Resu
     let exe_path = install_dir.join("sharexcreen.exe");
     if exe_path.exists() {
         let _ = std::fs::remove_file(&exe_path);
+    }
+    let updater_path = install_dir.join("Updater.exe");
+    if updater_path.exists() {
+        let _ = std::fs::remove_file(&updater_path);
     }
     let src_dir = install_dir.join("src");
     if src_dir.exists() {

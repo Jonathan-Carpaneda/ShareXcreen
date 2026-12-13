@@ -4535,13 +4535,14 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sxc-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
  "eframe",
  "image",
+ "serde_json",
  "sxc-audio",
  "sxc-capture",
  "sxc-codec",
@@ -4557,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "sxc-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "sxc-core",
@@ -4567,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "sxc-capture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "sxc-codec",
@@ -4579,7 +4580,7 @@ dependencies = [
 
 [[package]]
 name = "sxc-codec"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "sxc-core",
@@ -4591,7 +4592,7 @@ dependencies = [
 
 [[package]]
 name = "sxc-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -4606,7 +4607,7 @@ dependencies = [
 
 [[package]]
 name = "sxc-installer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4617,7 +4618,7 @@ dependencies = [
 
 [[package]]
 name = "sxc-session"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "iroh",
@@ -4632,7 +4633,7 @@ dependencies = [
 
 [[package]]
 name = "sxc-vpn"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

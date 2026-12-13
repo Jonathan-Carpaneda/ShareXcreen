@@ -4,8 +4,11 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
-use windows::core::{w, BOOL};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -20,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
@@ -30,18 +33,19 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, DrawIconEx, EnumThreadWindows, GetCursorPos, GetMessageW,
-    GetWindow, GetWindowTextLengthW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW, TranslateMessage, CS_DROPSHADOW, DI_NORMAL, GW_OWNER, HICON,
-    HWND_MESSAGE, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND, LWA_ALPHA, MSG, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AllowSetForegroundWindow, BringWindowToTop, CreateIconIndirect, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, EnumThreadWindows,
+    FindWindowExW, FindWindowW, GetCursorPos, GetMessageW, GetWindow, GetWindowTextLengthW,
+    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+    ShowWindow, ShowWindowAsync, SystemParametersInfoW, TranslateMessage, ASFW_ANY, CS_DROPSHADOW,
+    DI_NORMAL, GW_OWNER, HICON, HWND_MESSAGE, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND,
+    LWA_ALPHA, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -49,6 +53,8 @@ const WM_TRAY_SET_VISIBLE: u32 = WM_APP + 2;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
 const WM_TRAY_SHOW_TOAST: u32 = WM_APP + 4;
 const WM_TRAY_REFRESH_ICON: u32 = WM_APP + 5;
+const WM_TRAY_RESTORE_EXISTING: u32 = WM_APP + 6;
+const WM_TRAY_FORCE_QUIT: u32 = WM_APP + 7;
 
 const TRAY_ICON_ID: u32 = 1;
 const TOAST_TIMER_ID: usize = 1;
@@ -164,6 +170,79 @@ pub fn bring_hwnd_to_front(main_hwnd: isize) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// Holds the named Win32 single-instance mutex until the primary GUI exits.
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub enum SingleInstanceOutcome {
+    Primary(SingleInstanceGuard),
+    AlreadyRunning,
+}
+
+/// Attempts to acquire a named Win32 mutex for single-instance enforcement.
+pub fn acquire_single_instance_mutex(name: &str) -> SingleInstanceOutcome {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let Ok(handle) = (unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }) else {
+        // If mutex creation unexpectedly fails, allow running cleanly rather than blocking launch.
+        return SingleInstanceOutcome::Primary(SingleInstanceGuard(HANDLE::default()));
+    };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return SingleInstanceOutcome::AlreadyRunning;
+    }
+    SingleInstanceOutcome::Primary(SingleInstanceGuard(handle))
+}
+
+/// Acquires ShareXcreen's GUI single-instance mutex.
+pub fn acquire_app_single_instance() -> SingleInstanceOutcome {
+    acquire_single_instance_mutex("Local\\ShareXcreenSingleInstanceMutex")
+}
+
+/// Asks an already-running ShareXcreen instance (even minimized to tray) to open and focus.
+pub fn signal_existing_instance_to_restore() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if let Ok(tray_hwnd) = FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            w!("ShareXcreenTrayWindowClass"),
+            PCWSTR::null(),
+        ) {
+            if !tray_hwnd.is_invalid() {
+                let _ = PostMessageW(
+                    Some(tray_hwnd),
+                    WM_TRAY_RESTORE_EXISTING,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                return;
+            }
+        }
+        if let Ok(main_hwnd) = FindWindowW(
+            PCWSTR::null(),
+            w!("ShareXcreen — P2P Screen & Audio"),
+        ) {
+            if !main_hwnd.is_invalid() {
+                let _ = ShowWindow(main_hwnd, SW_SHOW);
+                let _ = ShowWindow(main_hwnd, SW_RESTORE);
+                let _ = BringWindowToTop(main_hwnd);
+                let _ = SetForegroundWindow(main_hwnd);
+            }
         }
     }
 }
@@ -1181,6 +1260,14 @@ unsafe extern "system" fn tray_wnd_proc(
             refresh_tray_icon(hwnd);
             LRESULT(0)
         }
+        WM_TRAY_RESTORE_EXISTING => {
+            trigger_restore();
+            LRESULT(0)
+        }
+        WM_TRAY_FORCE_QUIT => {
+            trigger_quit();
+            LRESULT(0)
+        }
         WM_TRAY_SHUTDOWN => {
             hide_popup_window();
             hide_toast_window();
@@ -1535,5 +1622,24 @@ mod tests {
         let (x, y) = toast_position_bottom_right(work);
         assert_eq!(x, 1920 - TOAST_WIDTH - 16);
         assert_eq!(y, 1040 - TOAST_HEIGHT - 16);
+    }
+
+    #[test]
+    fn single_instance_guard_detects_second_acquisition() {
+        let name = format!("Local\\ShareXcreenTestMutex_{}", std::process::id());
+        let first = acquire_single_instance_mutex(&name);
+        let guard = match first {
+            SingleInstanceOutcome::Primary(g) => g,
+            SingleInstanceOutcome::AlreadyRunning => panic!("first acquisition should be Primary"),
+        };
+        assert!(matches!(
+            acquire_single_instance_mutex(&name),
+            SingleInstanceOutcome::AlreadyRunning
+        ));
+        drop(guard);
+        assert!(matches!(
+            acquire_single_instance_mutex(&name),
+            SingleInstanceOutcome::Primary(_)
+        ));
     }
 }
