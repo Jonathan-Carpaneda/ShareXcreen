@@ -653,16 +653,23 @@ impl InstallerApp {
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
+                        let inner_w = ui.available_width();
+                        ui.set_min_width(inner_w);
                         egui::ScrollArea::vertical()
-                            .max_height(175.0)
+                            .auto_shrink([false, false])
+                            .max_height(185.0)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 for line in &self.logs {
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(theme.text_secondary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(line)
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(theme.text_secondary),
+                                        )
+                                        .wrap(),
                                     );
                                 }
                             });
