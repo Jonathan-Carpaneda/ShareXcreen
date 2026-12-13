@@ -285,6 +285,7 @@ struct ShareXcreenApp {
     available_update: Option<AvailableUpdate>,
     update_banner_dismissed: bool,
     update_banner_spring: Spring,
+    manual_update_check_pending: bool,
 }
 
 impl Drop for ShareXcreenApp {
@@ -432,6 +433,7 @@ impl ShareXcreenApp {
             available_update: None,
             update_banner_dismissed: false,
             update_banner_spring: Spring::snappy(0.0),
+            manual_update_check_pending: false,
         }
     }
 
@@ -2872,7 +2874,13 @@ impl ShareXcreenApp {
         }
     }
 
-    fn render_network_hardware_tab(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+    fn render_network_hardware_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        time: f64,
+        theme: &Theme,
+    ) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -3001,6 +3009,115 @@ impl ShareXcreenApp {
                     });
                 });
             });
+
+            ui.add_space(10.0);
+            let mut trigger_recheck = false;
+            let mut start_update_tag: Option<String> = None;
+            let available_update = self.available_update.clone();
+            let is_checking_update = self.update_check_rx.is_some();
+            if is_checking_update || available_update.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            glass_card(ui, theme, available_update.is_some(), |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Versão & Atualizações")
+                            .size(15.5)
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_checking_update {
+                            status_pill_colored(
+                                ui,
+                                "VERIFICANDO",
+                                false,
+                                Some(time),
+                                CONNECTING_YELLOW,
+                                theme,
+                            );
+                        } else if let Some(upd) = &available_update {
+                            status_pill_colored(
+                                ui,
+                                &format!("NOVA v{}", upd.version),
+                                true,
+                                Some(time),
+                                LIVE_GREEN,
+                                theme,
+                            );
+                        } else {
+                            status_pill(ui, "ATUALIZADO", false, None, theme);
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Versão instalada: v{CURRENT_VERSION}"
+                            ))
+                            .strong()
+                            .color(theme.text_primary),
+                        );
+                        let subtitle = if is_checking_update {
+                            "Consultando a última release publicada no GitHub...".to_string()
+                        } else if let Some(upd) = &available_update {
+                            format!(
+                                "Nova versão v{} disponível para download e compilação via Updater.",
+                                upd.version
+                            )
+                        } else {
+                            "Você já está utilizando a versão mais recente publicada.".to_string()
+                        };
+                        ui.label(
+                            egui::RichText::new(subtitle)
+                                .size(11.5)
+                                .color(theme.text_secondary),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !is_checking_update {
+                            if let Some(upd) = &available_update {
+                                let upd_btn = egui::Button::new(
+                                    egui::RichText::new("Atualizar agora")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(theme.accent_fg),
+                                )
+                                .fill(theme.accent)
+                                .corner_radius(CornerRadius::same(10));
+                                let upd_resp = ui.add_sized([132.0, 28.0], upd_btn);
+                                if upd_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if upd_resp.clicked() {
+                                    start_update_tag = Some(upd.tag.clone());
+                                }
+                                ui.add_space(6.0);
+                            }
+                        }
+                        let check_btn = ui.add_enabled(
+                            !is_checking_update,
+                            egui::Button::new("Verificar atualizações"),
+                        );
+                        if check_btn.hovered() && !is_checking_update {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if check_btn.clicked() {
+                            trigger_recheck = true;
+                        }
+                    });
+                });
+            });
+            if trigger_recheck {
+                self.manual_update_check_pending = true;
+                self.update_check_rx = Some(spawn_update_check(ctx.clone()));
+            } else if let Some(tag) = start_update_tag {
+                self.start_app_update(ctx, &tag);
+            }
 
             ui.add_space(10.0);
             ui.columns(2, |cols| {
@@ -3388,12 +3505,55 @@ impl ShareXcreenApp {
         let Some(rx) = self.update_check_rx.as_ref() else {
             return;
         };
-        if let Ok(result) = rx.try_recv() {
-            if let Some(upd) = result {
-                self.available_update = Some(upd);
-                self.update_banner_dismissed = false;
+        match rx.try_recv() {
+            Ok(result) => {
+                let manual = self.manual_update_check_pending;
+                self.manual_update_check_pending = false;
+                if let Some(upd) = result {
+                    if manual {
+                        self.toast.show(
+                            format!("Nova versão v{} disponível!", upd.version),
+                            ToastKind::Success,
+                            2.8,
+                        );
+                    }
+                    self.available_update = Some(upd);
+                    self.update_banner_dismissed = false;
+                } else {
+                    self.available_update = None;
+                    if manual {
+                        self.toast.show(
+                            format!(
+                                "Você já está na versão mais recente (v{CURRENT_VERSION})!"
+                            ),
+                            ToastKind::Info,
+                            2.5,
+                        );
+                    }
+                }
+                self.update_check_rx = None;
             }
-            self.update_check_rx = None;
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_check_rx = None;
+                self.manual_update_check_pending = false;
+            }
+        }
+    }
+
+    fn start_app_update(&mut self, ctx: &egui::Context, tag: &str) {
+        match launch_updater_exe(tag) {
+            Ok(()) => {
+                self.finish_exit();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(err) => {
+                self.toast.show(
+                    format!("Não foi possível abrir o Updater: {err}"),
+                    ToastKind::Warning,
+                    3.5,
+                );
+            }
         }
     }
 
@@ -3495,19 +3655,7 @@ impl ShareXcreenApp {
         if dismiss_now {
             self.update_banner_dismissed = true;
         } else if let Some(tag) = start_update_tag {
-            match launch_updater_exe(&tag) {
-                Ok(()) => {
-                    self.finish_exit();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Err(err) => {
-                    self.toast.show(
-                        format!("Não foi possível abrir o Updater: {err}"),
-                        ToastKind::Warning,
-                        3.5,
-                    );
-                }
-            }
+            self.start_app_update(ctx, &tag);
         }
     }
 
@@ -3686,7 +3834,7 @@ impl eframe::App for ShareXcreenApp {
                         self.render_watch_stream_tab(tab_id, &mut child_ui, ctx, time, &theme)
                     }
                     AppTab::NetworkHardware => {
-                        self.render_network_hardware_tab(&mut child_ui, &theme)
+                        self.render_network_hardware_tab(&mut child_ui, ctx, time, &theme)
                     }
                 }
             });
