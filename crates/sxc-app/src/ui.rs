@@ -3788,6 +3788,7 @@ impl ShareXcreenApp {
                 self.tray.request_quit();
                 self.finish_exit();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                std::process::exit(0);
             }
             Err(err) => {
                 self.toast.show(

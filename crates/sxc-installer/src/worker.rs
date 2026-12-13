@@ -204,9 +204,14 @@ fn run_install(
             let _ = replace_binary_safe(&self_exe, &updater_exe);
         }
     }
-    if let Ok(self_exe) = std::env::current_exe() {
-        if self_exe != uninstaller_exe {
-            let _ = replace_binary_safe(&self_exe, &uninstaller_exe);
+    let uninstaller_src = if built_updater.is_file() {
+        Some(built_updater.clone())
+    } else {
+        std::env::current_exe().ok()
+    };
+    if let Some(src_uninst) = uninstaller_src {
+        if src_uninst != uninstaller_exe {
+            let _ = replace_binary_safe(&src_uninst, &uninstaller_exe);
         }
     }
 
