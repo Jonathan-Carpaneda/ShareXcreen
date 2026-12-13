@@ -2,6 +2,7 @@
 
 mod avatar;
 mod brand;
+mod gl_nv12;
 mod motion;
 mod session_store;
 mod tray;

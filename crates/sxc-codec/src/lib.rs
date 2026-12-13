@@ -5,7 +5,7 @@ pub mod encoder;
 pub mod gpu_processor;
 pub mod mf_common;
 
-pub use decoder::{DecodedFrame, VideoDecoder};
+pub use decoder::{DecodedFrame, DecodedNv12Frame, VideoDecoder};
 pub use detector::{
     detect_hardware, select_best_encoder, CodecKind, DetectedEncoder, DetectedGpu, EncoderBackend,
     GpuVendor, HardwareReport, NativeSdkStatus,

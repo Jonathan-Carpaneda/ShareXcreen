@@ -32,10 +32,28 @@ pub struct ViewerConfig {
 #[derive(Debug, Clone)]
 pub struct ViewerFrame {
     pub seq: u64,
-    pub rgba: Vec<u8>,
+    pub y_plane: Vec<u8>,
+    pub uv_plane: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub timestamp_us: u64,
+}
+
+impl ViewerFrame {
+    /// Converts the tight NV12 Y/UV planes into tightly packed RGBA8 pixels (CPU fallback/tests).
+    pub fn to_rgba(&self) -> Vec<u8> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w < 2 || h < 2 {
+            return Vec::new();
+        }
+        let mut nv12 = Vec::with_capacity(self.y_plane.len() + self.uv_plane.len());
+        nv12.extend_from_slice(&self.y_plane);
+        nv12.extend_from_slice(&self.uv_plane);
+        let mut rgba = Vec::new();
+        sxc_codec::color::nv12_to_rgba(&nv12, w, h, w, &mut rgba);
+        rgba
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -556,14 +574,15 @@ fn run_video_decode_thread(
         }
 
         if let Some((_, _, _, dec)) = decoder.as_mut() {
-            if let Ok(frames) = dec.decode(&pkt.payload, pkt.header.timestamp_us) {
+            if let Ok(frames) = dec.decode_nv12(&pkt.payload, pkt.header.timestamp_us) {
                 for f in frames {
                     seq += 1;
                     frames_decoded.store(seq, Ordering::Relaxed);
                     if let Ok(mut guard) = latest_frame.lock() {
                         *guard = Some(ViewerFrame {
                             seq,
-                            rgba: f.rgba,
+                            y_plane: f.y_plane,
+                            uv_plane: f.uv_plane,
                             width: f.width,
                             height: f.height,
                             timestamp_us: f.timestamp_us,

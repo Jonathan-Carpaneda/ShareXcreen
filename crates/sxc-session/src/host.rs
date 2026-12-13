@@ -9,7 +9,8 @@ use sxc_audio::{
     find_discord_root_pid, is_discord_process_name, resolve_audio_target_pid, AudioCapturer,
 };
 use sxc_capture::{
-    enumerate_monitors, DxgiCapturer, ScreenCaptureSource, TestPatternCapturer, WindowCapturer,
+    enumerate_monitors, DxgiCapturer, HighResFramePacer, ScreenCaptureSource, TestPatternCapturer,
+    WindowCapturer,
 };
 use sxc_codec::{
     create_d3d11_dxgi_manager_for_adapter, D3dDeviceBundle, EncodedPacket, EncoderBackend,
@@ -1053,6 +1054,7 @@ fn run_video_capture_encode_thread(
     let mut low_encoder: Option<(u32, u32, u32, VideoEncoder)> = None;
     let mut low_frame_skip_counter = 0u64;
     let mut last_encoded_at = Instant::now() - Duration::from_secs(1);
+    let mut pacer = HighResFramePacer::new(profile.fps);
 
     while !stop_flag.load(Ordering::Relaxed) {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1168,6 +1170,7 @@ fn run_video_capture_encode_thread(
                 }
                 WorkerCommand::UpdateProfile(new_prof) => {
                     profile = new_prof;
+                    pacer.set_fps(profile.fps);
                     let (nw, nh) = profile.resolution.resolve(src_w, src_h);
                     enc_w = nw;
                     enc_h = nh;
@@ -1217,11 +1220,10 @@ fn run_video_capture_encode_thread(
             }
         }
 
-        let frame_interval = Duration::from_micros(1_000_000 / profile.fps.max(1) as u64);
-        let tick_start = Instant::now();
+        let cap_timeout_ms = pacer.capture_timeout_ms();
 
         if gpu_zero_copy_enabled && capturer.supports_gpu_capture() && encoder.supports_d3d11_input() {
-            match capturer.next_gpu_frame(16) {
+            match capturer.next_gpu_frame(cap_timeout_ms) {
                 Ok(Some(gpu_frame)) => {
                     if last_kf_at.elapsed()
                         >= Duration::from_secs(profile.keyframe_interval_secs.max(1) as u64)
@@ -1232,10 +1234,7 @@ fn run_video_capture_encode_thread(
                         && !force_kf
                         && last_encoded_at.elapsed() < Duration::from_millis(66)
                     {
-                        let elapsed = tick_start.elapsed();
-                        if elapsed < frame_interval {
-                            std::thread::sleep(frame_interval - elapsed);
-                        }
+                        pacer.wait_next_frame();
                         continue;
                     }
                     last_encoded_at = Instant::now();
@@ -1308,7 +1307,7 @@ fn run_video_capture_encode_thread(
                 }
             }
         } else {
-            match capturer.next_frame(16) {
+            match capturer.next_frame(cap_timeout_ms) {
                 Ok(Some(frame)) => {
                     if last_kf_at.elapsed()
                         >= Duration::from_secs(profile.keyframe_interval_secs.max(1) as u64)
@@ -1319,10 +1318,7 @@ fn run_video_capture_encode_thread(
                         && !force_kf
                         && last_encoded_at.elapsed() < Duration::from_millis(66)
                     {
-                        let elapsed = tick_start.elapsed();
-                        if elapsed < frame_interval {
-                            std::thread::sleep(frame_interval - elapsed);
-                        }
+                        pacer.wait_next_frame();
                         continue;
                     }
                     last_encoded_at = Instant::now();
@@ -1386,10 +1382,7 @@ fn run_video_capture_encode_thread(
             }
         }
 
-        let elapsed = tick_start.elapsed();
-        if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
-        }
+        pacer.wait_next_frame();
     }
 }
 

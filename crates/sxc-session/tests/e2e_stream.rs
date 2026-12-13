@@ -120,8 +120,11 @@ async fn end_to_end_host_and_viewer_stream_video_and_audio_over_iroh() {
         }
         if let Some(frame) = viewer.latest_frame() {
             if frame.seq > last_seq {
-                assert_eq!(frame.rgba.len(), (frame.width * frame.height * 4) as usize);
-                assert!(frame.rgba.iter().any(|&b| b != 0 && b != 255));
+                assert_eq!(frame.y_plane.len(), (frame.width * frame.height) as usize);
+                assert_eq!(frame.uv_plane.len(), (frame.width * frame.height / 2) as usize);
+                let rgba = frame.to_rgba();
+                assert_eq!(rgba.len(), (frame.width * frame.height * 4) as usize);
+                assert!(rgba.iter().any(|&b| b != 0 && b != 255));
                 last_seq = frame.seq;
                 distinct_frames += 1;
             }
@@ -378,7 +381,7 @@ async fn host_self_watch_via_ephemeral_key_streams_and_revokes_cleanly() {
     let mut got_frame = false;
     while tokio::time::Instant::now() < frame_deadline {
         if let Some(frame) = viewer.latest_frame() {
-            if frame.width > 0 && frame.height > 0 && !frame.rgba.is_empty() {
+            if frame.width > 0 && frame.height > 0 && !frame.y_plane.is_empty() {
                 got_frame = true;
                 break;
             }
@@ -474,7 +477,7 @@ async fn viewer_reconnects_cleanly_after_host_stops_and_restarts_stream() {
     let mut got_frame1 = false;
     while tokio::time::Instant::now() < frame_deadline1 {
         if let Some(frame) = viewer1.latest_frame() {
-            if frame.width > 0 && frame.height > 0 && !frame.rgba.is_empty() {
+            if frame.width > 0 && frame.height > 0 && !frame.y_plane.is_empty() {
                 got_frame1 = true;
                 break;
             }
@@ -561,7 +564,7 @@ async fn viewer_reconnects_cleanly_after_host_stops_and_restarts_stream() {
     let mut got_frame2 = false;
     while tokio::time::Instant::now() < frame_deadline2 {
         if let Some(frame) = viewer2.latest_frame() {
-            if frame.width > 0 && frame.height > 0 && !frame.rgba.is_empty() {
+            if frame.width > 0 && frame.height > 0 && !frame.y_plane.is_empty() {
                 got_frame2 = true;
                 break;
             }

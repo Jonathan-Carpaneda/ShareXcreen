@@ -27,6 +27,7 @@ use crate::brand::{
     apply_theme_visuals, generate_app_icon, install_windows_fonts, paint_backdrop,
     paint_brand_logo, Theme, CONNECTING_YELLOW, LIVE_GREEN,
 };
+use crate::gl_nv12::{fit_video_rect, GlNv12Renderer};
 use crate::motion::{paint_sparkline, SparklineHistory, Spring, ToastKind, ToastState};
 use crate::session_store::{
     clear_dpapi_secret, default_session_path, load_dpapi_secret, save_dpapi_secret,
@@ -278,6 +279,7 @@ struct ShareXcreenApp {
     fullscreen_last_pointer_move: Option<std::time::Instant>,
     viewer_hud_spring: Spring,
     viewer_hud_rects: Vec<egui::Rect>,
+    nv12_renderer: Arc<std::sync::Mutex<GlNv12Renderer>>,
 
     // Apple-style spring motion & telemetry history
     intro_spring: Spring,
@@ -428,6 +430,7 @@ impl ShareXcreenApp {
             fullscreen_last_pointer_move: None,
             viewer_hud_spring: Spring::smooth(1.0),
             viewer_hud_rects: Vec::new(),
+            nv12_renderer: Arc::new(std::sync::Mutex::new(GlNv12Renderer::new())),
             intro_spring,
             tab_transition_spring: Spring::snappy(1.0),
             tab_direction: 1.0,
@@ -879,18 +882,33 @@ impl ShareXcreenApp {
                 if !self.window_hidden && active_watch_id == Some(vt.id) {
                     if let Some(frame) = viewer.take_frame_if_newer(vt.last_frame_seq) {
                         vt.last_frame_seq = frame.seq;
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [frame.width as usize, frame.height as usize],
-                            &frame.rgba,
-                        );
-                        if let Some(tex) = &mut vt.video_texture {
-                            tex.set(image, egui::TextureOptions::LINEAR);
-                        } else {
-                            vt.video_texture = Some(ctx.load_texture(
-                                tex_key,
-                                image,
-                                egui::TextureOptions::LINEAR,
-                            ));
+                        let use_gl_nv12 = self
+                            .nv12_renderer
+                            .lock()
+                            .map(|mut r| {
+                                if r.is_failed() {
+                                    false
+                                } else {
+                                    r.submit_frame(vt.id, Arc::new(frame.clone()));
+                                    true
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !use_gl_nv12 {
+                            let rgba = frame.to_rgba();
+                            let image = egui::ColorImage::from_rgba_unmultiplied(
+                                [frame.width as usize, frame.height as usize],
+                                &rgba,
+                            );
+                            if let Some(tex) = &mut vt.video_texture {
+                                tex.set(image, egui::TextureOptions::LINEAR);
+                            } else {
+                                vt.video_texture = Some(ctx.load_texture(
+                                    tex_key,
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
                         }
                     }
                 }
@@ -903,6 +921,9 @@ impl ShareXcreenApp {
                 vt.roster.clear();
                 vt.video_texture = None;
                 vt.last_frame_seq = 0;
+                if let Ok(mut r) = self.nv12_renderer.lock() {
+                    r.mark_tab_removed(vt.id);
+                }
                 if let Some(eph_pk) = vt.local_ephemeral_pk.take() {
                     self.local_self_viewer_keys.remove(&eph_pk);
                     allowlist_dirty = true;
@@ -1192,6 +1213,9 @@ impl ShareXcreenApp {
     fn close_viewer_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
         if let Some(pos) = self.viewer_tabs.iter().position(|t| t.id == tab_id) {
             let mut removed = self.viewer_tabs.remove(pos);
+            if let Ok(mut r) = self.nv12_renderer.lock() {
+                r.mark_tab_removed(tab_id);
+            }
             if let Some(eph_pk) = removed.local_ephemeral_pk.take() {
                 self.local_self_viewer_keys.remove(&eph_pk);
                 self.apply_live_allowlist_if_hosting();
@@ -2820,8 +2844,32 @@ impl ShareXcreenApp {
             );
         }
 
-        let has_tex = self.viewer_tabs[idx].video_texture.is_some();
-        if let Some(tex) = &self.viewer_tabs[idx].video_texture {
+        let (gl_failed, nv12_dims) = self
+            .nv12_renderer
+            .lock()
+            .map(|r| (r.is_failed(), r.frame_dims(tab_id)))
+            .unwrap_or((true, None));
+        let has_tex = (!gl_failed && nv12_dims.is_some())
+            || self.viewer_tabs[idx].video_texture.is_some();
+
+        if !gl_failed {
+            if let Some((vw, vh)) = nv12_dims {
+                let img_rect = fit_video_rect(canvas_rect, vw, vh);
+                let renderer_arc = Arc::clone(&self.nv12_renderer);
+                painter.add(egui::PaintCallback {
+                    rect: img_rect,
+                    callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                        move |_info, glow_painter| {
+                            if let Ok(mut r) = renderer_arc.lock() {
+                                r.paint_tab(glow_painter.gl(), tab_id);
+                            }
+                        },
+                    )),
+                });
+            } else {
+                paint_viewer_idle_hero(ui, canvas_rect, time, &self.viewer_tabs[idx].status, theme);
+            }
+        } else if let Some(tex) = &self.viewer_tabs[idx].video_texture {
             let tex_size = tex.size_vec2();
             let scale = (canvas_rect.width() / tex_size.x)
                 .min(canvas_rect.height() / tex_size.y)
@@ -3692,6 +3740,9 @@ impl ShareXcreenApp {
                         self.shutdown_all_sessions();
                         self.host_session_token.clear();
                         self.viewer_tabs.clear();
+                        if let Ok(mut r) = self.nv12_renderer.lock() {
+                            r.clear_all_tabs();
+                        }
                         clear_dpapi_secret(&default_session_path());
                         self.unlocked_secret_key = None;
                         self.show_profile_popover = false;
@@ -4094,6 +4145,14 @@ impl eframe::App for ShareXcreenApp {
         }
 
         paint_dynamic_toast(ctx, &self.toast, &theme);
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            if let Ok(mut r) = self.nv12_renderer.lock() {
+                r.destroy(gl);
+            }
+        }
     }
 }
 

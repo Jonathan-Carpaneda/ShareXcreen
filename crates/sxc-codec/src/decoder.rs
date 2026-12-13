@@ -21,7 +21,7 @@ use windows::Win32::System::Variant::VARIANT;
 const MF_LOW_LATENCY_GUID: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
 const MF_SA_D3D11_AWARE: GUID = GUID::from_u128(0x206b4fc8_fcf9_4c51_afe3_9764369e33a0);
 
-use crate::color::nv12_to_rgba_cropped;
+use crate::color::nv12_to_rgba;
 use crate::detector::CodecKind;
 use crate::mf_common::{
     create_compressed_video_media_type, create_d3d11_dxgi_manager, create_nv12_media_type,
@@ -34,6 +34,36 @@ pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub timestamp_us: u64,
+}
+
+/// Decoded tight NV12 frame with separate Y (`width * height`) and interleaved UV (`width * height / 2`) planes.
+#[derive(Debug, Clone)]
+pub struct DecodedNv12Frame {
+    pub y_plane: Vec<u8>,
+    pub uv_plane: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_us: u64,
+}
+
+impl DecodedNv12Frame {
+    pub fn to_rgba(&self) -> DecodedFrame {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut nv12 = Vec::with_capacity(self.y_plane.len() + self.uv_plane.len());
+        nv12.extend_from_slice(&self.y_plane);
+        nv12.extend_from_slice(&self.uv_plane);
+        let mut rgba = Vec::new();
+        if w >= 2 && h >= 2 {
+            nv12_to_rgba(&nv12, w, h, w, &mut rgba);
+        }
+        DecodedFrame {
+            rgba,
+            width: self.width,
+            height: self.height,
+            timestamp_us: self.timestamp_us,
+        }
+    }
 }
 
 pub struct VideoDecoder {
@@ -155,6 +185,11 @@ impl VideoDecoder {
     }
 
     pub fn decode(&mut self, packet: &[u8], timestamp_us: u64) -> Result<Vec<DecodedFrame>> {
+        let nv12_frames = self.decode_nv12(packet, timestamp_us)?;
+        Ok(nv12_frames.into_iter().map(|f| f.to_rgba()).collect())
+    }
+
+    pub fn decode_nv12(&mut self, packet: &[u8], timestamp_us: u64) -> Result<Vec<DecodedNv12Frame>> {
         if packet.is_empty() {
             return Ok(Vec::new());
         }
@@ -179,6 +214,11 @@ impl VideoDecoder {
     }
 
     pub fn flush(&mut self) -> Result<Vec<DecodedFrame>> {
+        let nv12_frames = self.flush_nv12()?;
+        Ok(nv12_frames.into_iter().map(|f| f.to_rgba()).collect())
+    }
+
+    pub fn flush_nv12(&mut self) -> Result<Vec<DecodedNv12Frame>> {
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
@@ -186,7 +226,7 @@ impl VideoDecoder {
         self.drain_outputs()
     }
 
-    fn drain_outputs(&mut self) -> Result<Vec<DecodedFrame>> {
+    fn drain_outputs(&mut self) -> Result<Vec<DecodedNv12Frame>> {
         let mut frames = Vec::new();
         loop {
             let mut out_sample: Option<IMFSample> = None;
@@ -220,7 +260,7 @@ impl VideoDecoder {
             match hr {
                 Ok(()) => {
                     if let Some(sample) = produced {
-                        if let Some(frame) = self.extract_decoded_frame(&sample)? {
+                        if let Some(frame) = self.extract_decoded_nv12_frame(&sample)? {
                             frames.push(frame);
                         }
                     }
@@ -288,9 +328,9 @@ impl VideoDecoder {
         Ok(tex)
     }
 
-    fn extract_decoded_frame(&mut self, sample: &IMFSample) -> Result<Option<DecodedFrame>> {
-        let w = self.width as usize;
-        let h = self.height as usize;
+    fn extract_decoded_nv12_frame(&mut self, sample: &IMFSample) -> Result<Option<DecodedNv12Frame>> {
+        let w = (self.width as usize) & !1;
+        let h = (self.height as usize) & !1;
 
         if self.d3d_bundle.is_some() {
             if let Ok(buf) = unsafe { sample.GetBufferByIndex(0) } {
@@ -330,25 +370,27 @@ impl VideoDecoder {
                                     .context("Map decoded NV12 staging texture failed")?;
                             }
 
-                            let mut rgba = Vec::new();
-                            if w > 0 && h > 0 && !mapped.pData.is_null() {
+                            let planes = if w >= 2 && h >= 2 && !mapped.pData.is_null() {
                                 let stride = mapped.RowPitch as usize;
                                 let coded_h = desc.Height as usize;
                                 let nv12_len = stride * coded_h * 3 / 2;
                                 let nv12 = unsafe {
                                     std::slice::from_raw_parts(mapped.pData.cast::<u8>(), nv12_len)
                                 };
-                                nv12_to_rgba_cropped(nv12, w, h, coded_h, stride, &mut rgba);
-                            }
+                                copy_nv12_cropped_planes(nv12, w, h, coded_h, stride)
+                            } else {
+                                None
+                            };
                             unsafe { bundle.context.Unmap(&staging, 0) };
 
-                            if !rgba.is_empty() {
+                            if let Some((y_plane, uv_plane)) = planes {
                                 let ts_100ns =
                                     unsafe { sample.GetSampleTime().unwrap_or(0) }.max(0) as u64;
-                                return Ok(Some(DecodedFrame {
-                                    rgba,
-                                    width: self.width,
-                                    height: self.height,
+                                return Ok(Some(DecodedNv12Frame {
+                                    y_plane,
+                                    uv_plane,
+                                    width: w as u32,
+                                    height: h as u32,
                                     timestamp_us: ts_100ns / 10,
                                 }));
                             }
@@ -372,25 +414,73 @@ impl VideoDecoder {
             }
 
             let nv12 = std::slice::from_raw_parts(ptr, len as usize);
-            let mut rgba = Vec::new();
-            if w > 0 && h > 0 {
-                nv12_to_rgba_cropped(nv12, w, h, self.coded_height as usize, self.stride, &mut rgba);
-            }
+            let planes = if w >= 2 && h >= 2 {
+                copy_nv12_cropped_planes(nv12, w, h, self.coded_height as usize, self.stride)
+            } else {
+                None
+            };
             buf.Unlock()?;
 
-            if rgba.is_empty() {
+            let Some((y_plane, uv_plane)) = planes else {
                 return Ok(None);
-            }
+            };
 
             let ts_100ns = sample.GetSampleTime().unwrap_or(0).max(0) as u64;
-            Ok(Some(DecodedFrame {
-                rgba,
-                width: self.width,
-                height: self.height,
+            Ok(Some(DecodedNv12Frame {
+                y_plane,
+                uv_plane,
+                width: w as u32,
+                height: h as u32,
                 timestamp_us: ts_100ns / 10,
             }))
         }
     }
+}
+
+/// Copies a possibly strided/cropped NV12 buffer into tight `y_plane` (`width * height`)
+/// and `uv_plane` (`width * (height / 2)`), ready for zero-overhead GPU GL texture upload.
+pub fn copy_nv12_cropped_planes(
+    nv12: &[u8],
+    display_width: usize,
+    display_height: usize,
+    coded_height: usize,
+    stride: usize,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let w = display_width & !1;
+    let h = display_height & !1;
+    if w < 2 || h < 2 {
+        return None;
+    }
+    let stride = stride.max(w);
+    let coded_h = coded_height.max(h);
+    let y_total = stride * coded_h;
+    let uv_rows = h / 2;
+    let needed = y_total + (uv_rows.saturating_sub(1) * stride) + w;
+    if nv12.len() < needed {
+        return None;
+    }
+
+    let y_len = w * h;
+    let uv_len = w * uv_rows;
+    let (y_plane, uv_plane) = if stride == w {
+        (
+            nv12[..y_len].to_vec(),
+            nv12[y_total..y_total + uv_len].to_vec(),
+        )
+    } else {
+        let mut y_out = Vec::with_capacity(y_len);
+        for row in 0..h {
+            let start = row * stride;
+            y_out.extend_from_slice(&nv12[start..start + w]);
+        }
+        let mut uv_out = Vec::with_capacity(uv_len);
+        for row in 0..uv_rows {
+            let start = y_total + row * stride;
+            uv_out.extend_from_slice(&nv12[start..start + w]);
+        }
+        (y_out, uv_out)
+    };
+    Some((y_plane, uv_plane))
 }
 
 fn activate_decoder_mft(subtype: windows::core::GUID) -> Result<IMFTransform> {
@@ -782,5 +872,59 @@ mod tests {
         );
         assert_eq!(low_frames.last().unwrap().width, low_w);
         assert_eq!(low_frames.last().unwrap().height, low_h);
+    }
+
+    #[test]
+    fn decode_nv12_produces_valid_tight_y_and_uv_planes() {
+        let w = 640u32;
+        let h = 360u32;
+        let fps = 30u32;
+
+        let mut encoder = VideoEncoder::new(EncoderConfig {
+            width: w,
+            height: h,
+            fps,
+            bitrate_kbps: 2_000,
+            max_bitrate_kbps: 3_000,
+            keyframe_interval_secs: 1,
+            low_latency: true,
+            rate_control: RateControlMode::Cbr,
+            codec_pref: VideoCodecPreference::H264,
+            force_backend: None,
+        })
+        .expect("VideoEncoder::new should succeed");
+
+        let mut decoder = VideoDecoder::new(encoder.active_info().codec, w, h, fps).unwrap();
+
+        let mut pkts = Vec::new();
+        for i in 0..8u32 {
+            let bgra = make_quadrant_bgra_frame(w, h, i);
+            pkts.extend(
+                encoder
+                    .encode_bgra(&bgra, w, h, (i as u64) * 33_333, i == 0)
+                    .unwrap(),
+            );
+        }
+        pkts.extend(encoder.flush().unwrap());
+
+        let mut nv12_frames = Vec::new();
+        for p in &pkts {
+            nv12_frames.extend(decoder.decode_nv12(&p.data, p.timestamp_us).unwrap());
+        }
+        nv12_frames.extend(decoder.flush_nv12().unwrap());
+
+        assert!(
+            nv12_frames.len() >= 5,
+            "Expected >= 5 NV12 frames, got {}",
+            nv12_frames.len()
+        );
+        let last = nv12_frames.last().unwrap();
+        assert_eq!(last.width, w);
+        assert_eq!(last.height, h);
+        assert_eq!(last.y_plane.len(), (w * h) as usize);
+        assert_eq!(last.uv_plane.len(), (w * h / 2) as usize);
+        let rgba_check = last.to_rgba();
+        let tl = ((h / 4) * w + (w / 4)) as usize * 4;
+        assert!(rgba_check.rgba[tl] > rgba_check.rgba[tl + 1] + 40);
     }
 }
