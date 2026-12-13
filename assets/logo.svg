@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="ShareXcreen Logo">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#16161A" />
+      <stop offset="100%" stop-color="#0B0B0D" />
+    </linearGradient>
+    <radialGradient id="liveGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#4ADE80" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Squircle container -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bgGrad)" stroke="#3F3F46" stroke-width="2.5" />
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1" />
+
+  <!-- Monochrome geometric prism-X -->
+  <line x1="90" y1="38" x2="38" y2="90" stroke="#A1A1AA" stroke-width="11" stroke-linecap="round" />
+  <line x1="38" y1="38" x2="90" y2="90" stroke="#FAFAFA" stroke-width="11" stroke-linecap="round" />
+
+  <!-- Signature live status dot -->
+  <circle cx="100" cy="100" r="17" fill="#0B0B0D" />
+  <circle cx="100" cy="100" r="15.5" fill="url(#liveGlow)" />
+  <circle cx="100" cy="100" r="11.5" fill="#22C55E" />
+  <circle cx="96.5" cy="96.5" r="3.2" fill="#86EFAC" fill-opacity="0.65" />
+</svg>
