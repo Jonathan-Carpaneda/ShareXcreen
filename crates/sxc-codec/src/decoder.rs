@@ -632,4 +632,155 @@ mod tests {
     fn software_h264_fallback_encode_decode_roundtrip() {
         run_encode_decode_roundtrip(Some(EncoderBackend::SoftwareMf));
     }
+
+    #[test]
+    fn hardware_d3d11_zero_copy_encode_decode_roundtrip() {
+        use crate::mf_common::create_d3d11_dxgi_manager;
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+            D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let Ok(d3d) = create_d3d11_dxgi_manager() else {
+            println!("Skipping D3D11 zero-copy test: no D3D11 device.");
+            return;
+        };
+        let d3d = Arc::new(d3d);
+
+        let src_w = 1280u32;
+        let src_h = 720u32;
+        let high_w = 640u32;
+        let high_h = 360u32;
+        let low_w = 320u32;
+        let low_h = 180u32;
+
+        let mut high_enc = match VideoEncoder::new_with_d3d(
+            EncoderConfig {
+                width: high_w,
+                height: high_h,
+                fps: 30,
+                bitrate_kbps: 2_500,
+                max_bitrate_kbps: 4_000,
+                keyframe_interval_secs: 1,
+                low_latency: true,
+                rate_control: RateControlMode::Cbr,
+                codec_pref: VideoCodecPreference::H264,
+                force_backend: None,
+            },
+            Some(Arc::clone(&d3d)),
+        ) {
+            Ok(e) if e.supports_d3d11_input() => e,
+            _ => {
+                println!("Skipping D3D11 zero-copy test: no hardware D3D11 MFT encoder available.");
+                return;
+            }
+        };
+
+        let mut low_enc = VideoEncoder::new_with_d3d(
+            EncoderConfig {
+                width: low_w,
+                height: low_h,
+                fps: 30,
+                bitrate_kbps: 1_000,
+                max_bitrate_kbps: 1_200,
+                keyframe_interval_secs: 1,
+                low_latency: true,
+                rate_control: RateControlMode::Cbr,
+                codec_pref: VideoCodecPreference::H264,
+                force_backend: Some(high_enc.active_info().backend),
+            },
+            Some(Arc::clone(&d3d)),
+        )
+        .expect("Low D3D11 simulcast encoder should initialize");
+        assert!(low_enc.supports_d3d11_input());
+
+        let mut high_dec =
+            VideoDecoder::new(high_enc.active_info().codec, high_w, high_h, 30).unwrap();
+        let mut low_dec =
+            VideoDecoder::new(low_enc.active_info().codec, low_w, low_h, 30).unwrap();
+
+        let mut high_pkts = Vec::new();
+        let mut low_pkts = Vec::new();
+        for i in 0..12u32 {
+            let bgra = make_quadrant_bgra_frame(src_w, src_h, i);
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: src_w,
+                Height: src_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: bgra.as_ptr().cast(),
+                SysMemPitch: src_w * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            unsafe {
+                d3d.device
+                    .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                    .unwrap();
+            }
+            let tex = tex.unwrap();
+            let ts = (i as u64) * 33_333;
+            high_pkts.extend(
+                high_enc
+                    .encode_d3d11_texture(&tex, src_w, src_h, 3.0, ts, i == 0)
+                    .expect("High D3D11 zero-copy encode should succeed"),
+            );
+            let low_src = high_enc.last_sdr_texture().unwrap_or_else(|| tex.clone());
+            low_pkts.extend(
+                low_enc
+                    .encode_d3d11_texture(&low_src, src_w, src_h, 3.0, ts, i == 0)
+                    .expect("Low D3D11 simulcast encode should succeed"),
+            );
+        }
+        high_pkts.extend(high_enc.flush().unwrap());
+        low_pkts.extend(low_enc.flush().unwrap());
+
+        let mut high_frames = Vec::new();
+        for p in &high_pkts {
+            high_frames.extend(high_dec.decode(&p.data, p.timestamp_us).unwrap());
+        }
+        high_frames.extend(high_dec.flush().unwrap());
+        assert!(
+            high_frames.len() >= 8,
+            "Expected >= 8 High GPU-decoded frames, got {}",
+            high_frames.len()
+        );
+        let last_h = high_frames.last().unwrap();
+        let tl = ((high_h / 4) * high_w + (high_w / 4)) as usize * 4;
+        assert!(
+            last_h.rgba[tl] > last_h.rgba[tl + 1] + 40 && last_h.rgba[tl] > last_h.rgba[tl + 2] + 40,
+            "GPU zero-copy High quadrant should preserve red, got RGB=({}, {}, {})",
+            last_h.rgba[tl],
+            last_h.rgba[tl + 1],
+            last_h.rgba[tl + 2]
+        );
+
+        let mut low_frames = Vec::new();
+        for p in &low_pkts {
+            low_frames.extend(low_dec.decode(&p.data, p.timestamp_us).unwrap());
+        }
+        low_frames.extend(low_dec.flush().unwrap());
+        assert!(
+            low_frames.len() >= 8,
+            "Expected >= 8 Low GPU-simulcast decoded frames, got {}",
+            low_frames.len()
+        );
+        assert_eq!(low_frames.last().unwrap().width, low_w);
+        assert_eq!(low_frames.last().unwrap().height, low_h);
+    }
 }

@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use windows::core::{Interface, GUID};
 use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFDXGIDeviceManager, MFCreateDXGIDeviceManager, MFCreateMediaType,
     MFStartup, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFMediaType_Video, MF_API_VERSION,
@@ -126,22 +127,52 @@ pub struct D3dDeviceBundle {
     pub manager: IMFDXGIDeviceManager,
 }
 
+unsafe impl Send for D3dDeviceBundle {}
+unsafe impl Sync for D3dDeviceBundle {}
+
 pub fn create_d3d11_dxgi_manager() -> Result<D3dDeviceBundle> {
+    create_d3d11_dxgi_manager_for_adapter(None)
+}
+
+pub fn create_d3d11_dxgi_manager_for_adapter(adapter_index: Option<u32>) -> Result<D3dDeviceBundle> {
     unsafe {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
-        .context("D3D11CreateDevice failed")?;
+        let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+
+        if let Some(idx) = adapter_index {
+            let factory =
+                CreateDXGIFactory1::<IDXGIFactory1>().context("CreateDXGIFactory1 failed")?;
+            let adapter1 = factory
+                .EnumAdapters1(idx)
+                .with_context(|| format!("EnumAdapters1({idx}) failed"))?;
+            let adapter: IDXGIAdapter = adapter1.cast()?;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("D3D11CreateDevice on specific adapter failed")?;
+        } else {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("D3D11CreateDevice failed")?;
+        }
 
         let device = device.context("Missing ID3D11Device")?;
         let context = context.context("Missing ID3D11DeviceContext")?;

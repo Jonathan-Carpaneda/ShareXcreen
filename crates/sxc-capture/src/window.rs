@@ -13,9 +13,10 @@ use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
@@ -41,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::BOOL;
 
-use crate::dxgi::{is_monitor_hdr, CapturedFrame, ScreenCaptureSource};
+use crate::dxgi::{is_monitor_hdr, CapturedFrame, GpuCapturedFrame, ScreenCaptureSource};
 use crate::hdr::{query_sdr_white_multiplier, HdrToSdrLut};
 use crate::monitors::enumerate_monitors;
 
@@ -197,6 +198,9 @@ struct WgcWindowCapture {
     pool_size: SizeInt32,
     staging: Option<ID3D11Texture2D>,
     staging_desc: (u32, u32, DXGI_FORMAT),
+    gpu_copy: Option<ID3D11Texture2D>,
+    gpu_copy_desc: (u32, u32, DXGI_FORMAT),
+    sdr_white_mult: f32,
     hdr_lut: HdrToSdrLut,
 }
 
@@ -223,6 +227,16 @@ impl WgcWindowCapture {
 
         let d3d_device = d3d_device.context("Missing WGC ID3D11Device")?;
         let d3d_context = d3d_context.context("Missing WGC ID3D11DeviceContext")?;
+        Self::open_on_device(hwnd, d3d_device, d3d_context)
+    }
+
+    fn open_on_device(
+        hwnd: HWND,
+        d3d_device: ID3D11Device,
+        d3d_context: ID3D11DeviceContext,
+    ) -> Result<Self> {
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
             .context("CreateDirect3D11DeviceFromDXGIDevice failed")?;
@@ -294,8 +308,41 @@ impl WgcWindowCapture {
             pool_size,
             staging: None,
             staging_desc: (0, 0, DXGI_FORMAT(0)),
+            gpu_copy: None,
+            gpu_copy_desc: (0, 0, DXGI_FORMAT(0)),
+            sdr_white_mult: sdr_mult,
             hdr_lut,
         })
+    }
+
+    fn ensure_gpu_copy(&mut self, w: u32, h: u32, fmt: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
+        if let Some(tex) = &self.gpu_copy {
+            if self.gpu_copy_desc == (w, h, fmt) {
+                return Ok(tex.clone());
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe { self.d3d_device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+            .context("CreateTexture2D(WGC GPU_COPY) failed")?;
+        let tex = tex.context("Missing WGC GPU copy texture")?;
+        self.gpu_copy = Some(tex.clone());
+        self.gpu_copy_desc = (w, h, fmt);
+        Ok(tex)
     }
 
     fn dimensions(&self) -> (u32, u32) {
@@ -386,6 +433,7 @@ impl WgcWindowCapture {
             );
             self.pool_size = content_size;
             self.staging = None;
+            self.gpu_copy = None;
         }
 
         let surface = frame.Surface().context("WGC frame.Surface() failed")?;
@@ -460,6 +508,107 @@ impl WgcWindowCapture {
             is_duplicate: false,
         }))
     }
+
+    fn capture_gpu_frame(
+        &mut self,
+        timeout_ms: u32,
+        out_w: &mut u32,
+        out_h: &mut u32,
+        started_at: Instant,
+    ) -> Result<Option<GpuCapturedFrame>> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let mut frame = self.drain_latest_frame();
+        while frame.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            frame = self.drain_latest_frame();
+        }
+
+        let Some(frame) = frame else {
+            let Some(tex) = &self.gpu_copy else {
+                return Ok(None);
+            };
+            return Ok(Some(GpuCapturedFrame {
+                texture: tex.clone(),
+                width: *out_w,
+                height: *out_h,
+                sdr_white_multiplier: self.sdr_white_mult,
+                timestamp_us: started_at.elapsed().as_micros() as u64,
+                is_duplicate: true,
+            }));
+        };
+
+        let content_size = frame.ContentSize().unwrap_or(self.pool_size);
+        if content_size.Width > 0
+            && content_size.Height > 0
+            && (content_size.Width != self.pool_size.Width
+                || content_size.Height != self.pool_size.Height)
+        {
+            let _ = self.pool.Recreate(
+                &self.winrt_device,
+                self.pixel_format,
+                2,
+                content_size,
+            );
+            self.pool_size = content_size;
+            self.staging = None;
+            self.gpu_copy = None;
+        }
+
+        let surface = frame.Surface().context("WGC frame.Surface() failed")?;
+        let access: IDirect3DDxgiInterfaceAccess = surface
+            .cast()
+            .context("WGC surface missing IDirect3DDxgiInterfaceAccess")?;
+        let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }
+            .context("WGC IDirect3DDxgiInterfaceAccess::GetInterface failed")?;
+
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src_tex.GetDesc(&mut src_desc) };
+
+        if src_desc.Width < 2 || src_desc.Height < 2 {
+            let _ = frame.Close();
+            return Ok(None);
+        }
+
+        let raw_w = (content_size.Width.max(2) as u32).min(src_desc.Width);
+        let raw_h = (content_size.Height.max(2) as u32).min(src_desc.Height);
+        let w = (raw_w & !1).max(2);
+        let h = (raw_h & !1).max(2);
+
+        let gpu_copy = self.ensure_gpu_copy(w, h, src_desc.Format)?;
+        let src_box = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        unsafe {
+            self.d3d_context.CopySubresourceRegion(
+                &gpu_copy,
+                0,
+                0,
+                0,
+                0,
+                &src_tex,
+                0,
+                Some(&src_box),
+            );
+        }
+        let _ = frame.Close();
+
+        *out_w = w;
+        *out_h = h;
+
+        Ok(Some(GpuCapturedFrame {
+            texture: gpu_copy,
+            width: w,
+            height: h,
+            sdr_white_multiplier: self.sdr_white_mult,
+            timestamp_us: started_at.elapsed().as_micros() as u64,
+            is_duplicate: false,
+        }))
+    }
 }
 
 impl Drop for WgcWindowCapture {
@@ -473,11 +622,30 @@ unsafe impl Send for WindowCapturer {}
 
 impl WindowCapturer {
     pub fn open(hwnd_raw: isize) -> Result<Self> {
+        Self::open_internal(hwnd_raw, None)
+    }
+
+    pub fn open_on_device(
+        hwnd_raw: isize,
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+    ) -> Result<Self> {
+        Self::open_internal(hwnd_raw, Some((device, context)))
+    }
+
+    fn open_internal(
+        hwnd_raw: isize,
+        shared_d3d: Option<(ID3D11Device, ID3D11DeviceContext)>,
+    ) -> Result<Self> {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
             return Err(anyhow!("A janela selecionada não existe mais."));
         }
-        let wgc = match WgcWindowCapture::open(hwnd) {
+        let wgc_res = match shared_d3d {
+            Some((dev, ctx)) => WgcWindowCapture::open_on_device(hwnd, dev, ctx),
+            None => WgcWindowCapture::open(hwnd),
+        };
+        let wgc = match wgc_res {
             Ok(w) => Some(w),
             Err(err) => {
                 warn!("WGC window capture unavailable, falling back to PrintWindow: {err:#}");
@@ -694,6 +862,47 @@ impl ScreenCaptureSource for WindowCapturer {
                 is_duplicate: !ok.as_bool(),
             }))
         }
+    }
+
+    fn supports_gpu_capture(&self) -> bool {
+        self.wgc.is_some()
+    }
+
+    fn next_gpu_frame(&mut self, timeout_ms: u32) -> Result<Option<GpuCapturedFrame>> {
+        unsafe {
+            if !IsWindow(Some(self.hwnd)).as_bool() {
+                return Err(anyhow!("A janela compartilhada foi fechada."));
+            }
+            if IsIconic(self.hwnd).as_bool() {
+                if let Some(tex) = self.wgc.as_ref().and_then(|w| w.gpu_copy.as_ref()) {
+                    return Ok(Some(GpuCapturedFrame {
+                        texture: tex.clone(),
+                        width: self.width,
+                        height: self.height,
+                        sdr_white_multiplier: self.wgc.as_ref().map_or(3.0, |w| w.sdr_white_mult),
+                        timestamp_us: self.started_at.elapsed().as_micros() as u64,
+                        is_duplicate: true,
+                    }));
+                }
+                return Ok(None);
+            }
+        }
+
+        if let Some(wgc) = self.wgc.as_mut() {
+            match wgc.capture_gpu_frame(
+                timeout_ms,
+                &mut self.width,
+                &mut self.height,
+                self.started_at,
+            ) {
+                Ok(frame_opt) => return Ok(frame_opt),
+                Err(err) => {
+                    warn!("WGC GPU capture failed, dropping to CPU fallback: {err:#}");
+                    self.wgc = None;
+                }
+            }
+        }
+        Ok(None)
     }
 }
 

@@ -1,11 +1,13 @@
 use anyhow::{anyhow, Context, Result};
+use std::sync::Arc;
 use sxc_core::profiles::{RateControlMode, VideoCodecPreference};
 use tracing::{info, warn};
 use windows::core::{Interface, GUID};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType,
-    IMFSample, IMFTransform, MFCreateMemoryBuffer, MFCreateSample, MFTEnumEx,
-    MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    IMFSample, IMFTransform, MFCreateDXGISurfaceBuffer, MFCreateMemoryBuffer, MFCreateSample,
+    MFTEnumEx, MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
     MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -23,6 +25,7 @@ use crate::color::{bgra_to_nv12_into, scale_bgra_fit_letterbox};
 use crate::detector::{
     classify_backend, detect_hardware, rank_encoders, CodecKind, DetectedEncoder, EncoderBackend,
 };
+use crate::gpu_processor::GpuVideoProcessor;
 use crate::mf_common::{
     create_compressed_video_media_type, create_d3d11_dxgi_manager, create_nv12_media_type,
     ensure_mf_initialized, D3dDeviceBundle,
@@ -75,7 +78,9 @@ pub struct VideoEncoder {
     transform: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
     codec_api: Option<ICodecAPI>,
-    _d3d_bundle: Option<D3dDeviceBundle>,
+    _d3d_bundle: Option<Arc<D3dDeviceBundle>>,
+    gpu_processor: Option<GpuVideoProcessor>,
+    d3d11_input_supported: bool,
     mft_provides_output_samples: bool,
     need_input_count: usize,
     scaled_bgra: Vec<u8>,
@@ -86,6 +91,13 @@ unsafe impl Send for VideoEncoder {}
 
 impl VideoEncoder {
     pub fn new(config: EncoderConfig) -> Result<Self> {
+        Self::new_with_d3d(config, None)
+    }
+
+    pub fn new_with_d3d(
+        config: EncoderConfig,
+        shared_d3d: Option<Arc<D3dDeviceBundle>>,
+    ) -> Result<Self> {
         let _ = ensure_mf_initialized()?;
 
         let report = detect_hardware();
@@ -99,7 +111,7 @@ impl VideoEncoder {
 
         let mut errors = Vec::new();
         for candidate in candidates {
-            match Self::try_init_candidate(&config, &candidate) {
+            match Self::try_init_candidate(&config, &candidate, shared_d3d.clone()) {
                 Ok(enc) => {
                     info!(
                         "Initialized video encoder: {} ({:?}, {:?}, hw={})",
@@ -156,7 +168,11 @@ impl VideoEncoder {
         }
     }
 
-    fn try_init_candidate(config: &EncoderConfig, candidate: &DetectedEncoder) -> Result<Self> {
+    fn try_init_candidate(
+        config: &EncoderConfig,
+        candidate: &DetectedEncoder,
+        shared_d3d: Option<Arc<D3dDeviceBundle>>,
+    ) -> Result<Self> {
         let transform = activate_encoder_mft(candidate)?;
 
         // Unlock async MFT before touching media types
@@ -171,23 +187,51 @@ impl VideoEncoder {
         }
 
         // Attach D3D11 DXGI manager for hardware MFTs
+        let mut d3d_manager_ok = false;
         let d3d_bundle = if candidate.is_hardware {
-            match create_d3d11_dxgi_manager() {
-                Ok(bundle) => {
-                    unsafe {
-                        let ptr = Interface::as_raw(&bundle.manager) as usize;
-                        let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, ptr);
+            let bundle_opt = match shared_d3d {
+                Some(b) => Some(b),
+                None => match create_d3d11_dxgi_manager() {
+                    Ok(b) => Some(Arc::new(b)),
+                    Err(err) => {
+                        warn!("D3D11 manager creation failed ({err:#}); continuing without DXGI manager");
+                        None
                     }
-                    Some(bundle)
+                },
+            };
+            if let Some(bundle) = bundle_opt {
+                unsafe {
+                    let ptr = Interface::as_raw(&bundle.manager) as usize;
+                    if transform
+                        .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, ptr)
+                        .is_ok()
+                    {
+                        d3d_manager_ok = true;
+                    }
                 }
-                Err(err) => {
-                    warn!("D3D11 manager creation failed ({err:#}); continuing without DXGI manager");
-                    None
-                }
+                Some(bundle)
+            } else {
+                None
             }
         } else {
             None
         };
+
+        let gpu_processor = if d3d_manager_ok {
+            d3d_bundle.as_ref().and_then(|b| {
+                GpuVideoProcessor::new(
+                    b.device.clone(),
+                    b.context.clone(),
+                    config.width,
+                    config.height,
+                    config.fps,
+                )
+                .ok()
+            })
+        } else {
+            None
+        };
+        let d3d11_input_supported = gpu_processor.is_some();
 
         let codec_api = transform.cast::<ICodecAPI>().ok();
         if let Some(api) = &codec_api {
@@ -263,11 +307,68 @@ impl VideoEncoder {
             event_gen,
             codec_api,
             _d3d_bundle: d3d_bundle,
+            gpu_processor,
+            d3d11_input_supported,
             mft_provides_output_samples,
             need_input_count: 0,
             scaled_bgra: Vec::new(),
             frame_duration_100ns,
         })
+    }
+
+    pub fn supports_d3d11_input(&self) -> bool {
+        self.d3d11_input_supported && self.gpu_processor.is_some()
+    }
+
+    pub fn last_sdr_texture(&self) -> Option<ID3D11Texture2D> {
+        self.gpu_processor
+            .as_ref()
+            .and_then(GpuVideoProcessor::last_sdr_texture)
+    }
+
+    /// Zero-readback GPU encode: tone-maps HDR (if needed), scales with aspect-preserving letterbox,
+    /// converts BGRA->NV12 on GPU via `ID3D11VideoProcessor`, and submits an `IMFSample` backed directly
+    /// by the VRAM `ID3D11Texture2D` via `MFCreateDXGISurfaceBuffer`.
+    pub fn encode_d3d11_texture(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        src_w: u32,
+        src_h: u32,
+        sdr_white_mult: f32,
+        timestamp_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedPacket>> {
+        let nv12_tex = {
+            let vp = self
+                .gpu_processor
+                .as_mut()
+                .context("GPU VideoProcessor not available on this encoder")?;
+            vp.convert_to_nv12(src_tex, src_w, src_h, sdr_white_mult)?
+        };
+
+        if force_keyframe {
+            if let Some(api) = &self.codec_api {
+                unsafe {
+                    let val = VARIANT::from(1u32);
+                    let _ = api.SetValue(&CODECAPI_AVENC_VIDEO_FORCE_KEY_FRAME, &val);
+                }
+            }
+        }
+
+        let sample = create_nv12_sample_from_dxgi_surface(
+            &nv12_tex,
+            (timestamp_us as i64) * 10,
+            self.frame_duration_100ns,
+        )?;
+
+        let mut packets = Vec::new();
+        if self.event_gen.is_some() {
+            self.feed_async(&sample, &mut packets)?;
+        } else {
+            self.feed_sync(&sample, &mut packets)?;
+        }
+
+        Ok(packets)
     }
 
     pub fn encode_bgra(
@@ -653,6 +754,27 @@ fn create_nv12_sample_from_bgra(
         buffer.Unlock()?;
         buffer.SetCurrentLength(nv12_len as u32)?;
 
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(sample_time_100ns)?;
+        sample.SetSampleDuration(duration_100ns)?;
+        Ok(sample)
+    }
+}
+
+fn create_nv12_sample_from_dxgi_surface(
+    nv12_tex: &ID3D11Texture2D,
+    sample_time_100ns: i64,
+    duration_100ns: i64,
+) -> Result<IMFSample> {
+    unsafe {
+        let sample = MFCreateSample().context("MFCreateSample failed")?;
+        let buffer: IMFMediaBuffer = MFCreateDXGISurfaceBuffer(
+            &ID3D11Texture2D::IID,
+            nv12_tex,
+            0,
+            false,
+        )
+        .context("MFCreateDXGISurfaceBuffer failed")?;
         sample.AddBuffer(&buffer)?;
         sample.SetSampleTime(sample_time_100ns)?;
         sample.SetSampleDuration(duration_100ns)?;

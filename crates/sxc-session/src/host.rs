@@ -11,7 +11,10 @@ use sxc_audio::{
 use sxc_capture::{
     enumerate_monitors, DxgiCapturer, ScreenCaptureSource, TestPatternCapturer, WindowCapturer,
 };
-use sxc_codec::{EncoderBackend, EncoderConfig, VideoEncoder};
+use sxc_codec::{
+    create_d3d11_dxgi_manager_for_adapter, D3dDeviceBundle, EncodedPacket, EncoderBackend,
+    EncoderConfig, VideoEncoder,
+};
 use sxc_core::abr::{AbrObservation, AdaptiveBitrateController, ViewerTierController};
 use sxc_core::audio_codec::encode_ima_adpcm;
 use sxc_core::profiles::{AudioSourceMode, SharingProfile};
@@ -852,14 +855,25 @@ async fn broadcast_roster(peers: &RwLock<HashMap<u64, ConnectedViewer>>) {
     }
 }
 
+struct OpenedCapture {
+    source: Box<dyn ScreenCaptureSource>,
+    d3d_bundle: Option<Arc<D3dDeviceBundle>>,
+    adapter_index: Option<u32>,
+}
+
 fn open_capture_source(
     target: &CaptureTarget,
     profile: &SharingProfile,
     use_test_pattern: bool,
-) -> Result<Box<dyn ScreenCaptureSource>> {
+    existing_d3d: Option<(&Arc<D3dDeviceBundle>, Option<u32>)>,
+) -> Result<OpenedCapture> {
     if use_test_pattern {
         let (w, h) = profile.resolution.resolve(640, 360);
-        return Ok(Box::new(TestPatternCapturer::new(w, h, profile.fps)));
+        return Ok(OpenedCapture {
+            source: Box::new(TestPatternCapturer::new(w, h, profile.fps)),
+            d3d_bundle: None,
+            adapter_index: None,
+        });
     }
     match target {
         CaptureTarget::Monitor(monitor_index) => {
@@ -872,9 +886,100 @@ fn open_capture_source(
                 .or_else(|| mons.iter().find(|m| m.is_primary))
                 .unwrap_or(&mons[0])
                 .clone();
-            Ok(Box::new(DxgiCapturer::open(mon)?))
+
+            let d3d = match existing_d3d {
+                Some((bundle, prev_idx)) if prev_idx == Some(mon.adapter_index) => {
+                    Some(Arc::clone(bundle))
+                }
+                _ => create_d3d11_dxgi_manager_for_adapter(Some(mon.adapter_index))
+                    .ok()
+                    .map(Arc::new),
+            };
+            if let Some(bundle) = &d3d {
+                if let Ok(dxgi) = DxgiCapturer::open_on_device(
+                    mon.clone(),
+                    bundle.device.clone(),
+                    bundle.context.clone(),
+                ) {
+                    return Ok(OpenedCapture {
+                        source: Box::new(dxgi),
+                        d3d_bundle: d3d,
+                        adapter_index: Some(mon.adapter_index),
+                    });
+                }
+            }
+            Ok(OpenedCapture {
+                source: Box::new(DxgiCapturer::open(mon)?),
+                d3d_bundle: None,
+                adapter_index: None,
+            })
         }
-        CaptureTarget::Window { hwnd, .. } => Ok(Box::new(WindowCapturer::open(*hwnd)?)),
+        CaptureTarget::Window { hwnd, .. } => {
+            let d3d = match existing_d3d {
+                Some((bundle, None)) => Some(Arc::clone(bundle)),
+                _ => create_d3d11_dxgi_manager_for_adapter(None)
+                    .ok()
+                    .map(Arc::new),
+            };
+            if let Some(bundle) = &d3d {
+                if let Ok(win) = WindowCapturer::open_on_device(
+                    *hwnd,
+                    bundle.device.clone(),
+                    bundle.context.clone(),
+                ) {
+                    return Ok(OpenedCapture {
+                        source: Box::new(win),
+                        d3d_bundle: d3d,
+                        adapter_index: None,
+                    });
+                }
+            }
+            Ok(OpenedCapture {
+                source: Box::new(WindowCapturer::open(*hwnd)?),
+                d3d_bundle: None,
+                adapter_index: None,
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_encoded_video_packets(
+    packets: Vec<EncodedPacket>,
+    tier: StreamQualityTier,
+    width: u32,
+    height: u32,
+    seq: &mut u64,
+    last_kf_at: &mut Instant,
+    force_kf: &mut bool,
+    video_tx: &mpsc::Sender<EncodedVideoMsg>,
+) {
+    if !packets.is_empty() {
+        *force_kf = false;
+    }
+    for pkt in packets {
+        if pkt.is_keyframe {
+            *last_kf_at = Instant::now();
+        }
+        let wire_codec = match pkt.codec {
+            sxc_codec::CodecKind::H264 => WireVideoCodec::H264,
+            sxc_codec::CodecKind::Hevc => WireVideoCodec::Hevc,
+        };
+        let msg = EncodedVideoMsg {
+            tier,
+            header: VideoPacketHeader {
+                seq: *seq,
+                timestamp_us: pkt.timestamp_us,
+                codec: wire_codec,
+                width: width as u16,
+                height: height as u16,
+                is_keyframe: pkt.is_keyframe,
+                payload_len: pkt.data.len() as u32,
+            },
+            payload: pkt.data,
+        };
+        *seq += 1;
+        let _ = video_tx.try_send(msg);
     }
 }
 
@@ -889,29 +994,35 @@ fn run_video_capture_encode_thread(
     encoder_info_tx: tokio::sync::oneshot::Sender<Result<String>>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let mut capturer = match open_capture_source(&capture_target, &profile, use_test_pattern) {
+    let opened = match open_capture_source(&capture_target, &profile, use_test_pattern, None) {
         Ok(c) => c,
         Err(err) => {
             let _ = encoder_info_tx.send(Err(err));
             return;
         }
     };
+    let mut capturer = opened.source;
+    let mut d3d_bundle = opened.d3d_bundle;
+    let mut adapter_index = opened.adapter_index;
 
     let (mut src_w, mut src_h) = capturer.dimensions();
     let (mut enc_w, mut enc_h) = profile.resolution.resolve(src_w, src_h);
 
-    let mut encoder = match VideoEncoder::new(EncoderConfig {
-        width: enc_w,
-        height: enc_h,
-        fps: profile.fps,
-        bitrate_kbps: profile.bitrate_kbps,
-        max_bitrate_kbps: profile.max_bitrate_kbps,
-        keyframe_interval_secs: profile.keyframe_interval_secs,
-        low_latency: profile.low_latency,
-        rate_control: profile.rate_control,
-        codec_pref: profile.codec,
-        force_backend,
-    }) {
+    let mut encoder = match VideoEncoder::new_with_d3d(
+        EncoderConfig {
+            width: enc_w,
+            height: enc_h,
+            fps: profile.fps,
+            bitrate_kbps: profile.bitrate_kbps,
+            max_bitrate_kbps: profile.max_bitrate_kbps,
+            keyframe_interval_secs: profile.keyframe_interval_secs,
+            low_latency: profile.low_latency,
+            rate_control: profile.rate_control,
+            codec_pref: profile.codec,
+            force_backend,
+        },
+        d3d_bundle.clone(),
+    ) {
         Ok(e) => e,
         Err(err) => {
             let _ = encoder_info_tx.send(Err(err));
@@ -919,8 +1030,14 @@ fn run_video_capture_encode_thread(
         }
     };
 
+    let mut gpu_zero_copy_enabled = capturer.supports_gpu_capture() && encoder.supports_d3d11_input();
+    let zero_copy_tag = if gpu_zero_copy_enabled {
+        " • GPU Zero-Copy"
+    } else {
+        ""
+    };
     let info_label = format!(
-        "{} ({} {})",
+        "{} ({} {}){zero_copy_tag}",
         encoder.active_info().friendly_name,
         encoder.active_info().backend.label(),
         encoder.active_info().codec.label()
@@ -952,18 +1069,21 @@ fn run_video_capture_encode_thread(
                         if low_encoder.is_none() {
                             let (lw, lh, lfps, lkbps) =
                                 compute_low_layer_params(enc_w, enc_h, &profile);
-                            if let Ok(enc) = VideoEncoder::new(EncoderConfig {
-                                width: lw,
-                                height: lh,
-                                fps: lfps,
-                                bitrate_kbps: lkbps,
-                                max_bitrate_kbps: lkbps,
-                                keyframe_interval_secs: 1,
-                                low_latency: true,
-                                rate_control: profile.rate_control,
-                                codec_pref: profile.codec,
-                                force_backend,
-                            }) {
+                            if let Ok(enc) = VideoEncoder::new_with_d3d(
+                                EncoderConfig {
+                                    width: lw,
+                                    height: lh,
+                                    fps: lfps,
+                                    bitrate_kbps: lkbps,
+                                    max_bitrate_kbps: lkbps,
+                                    keyframe_interval_secs: 1,
+                                    low_latency: true,
+                                    rate_control: profile.rate_control,
+                                    codec_pref: profile.codec,
+                                    force_backend,
+                                },
+                                d3d_bundle.clone(),
+                            ) {
                                 low_encoder = Some((lw, lh, lfps, enc));
                                 force_low_kf = true;
                             }
@@ -978,30 +1098,67 @@ fn run_video_capture_encode_thread(
                     }
                 }
                 WorkerCommand::UpdateCaptureTarget(new_target) => {
-                    if let Ok(new_cap) = open_capture_source(&new_target, &profile, use_test_pattern) {
-                        capturer = new_cap;
+                    let prev_d3d_pair = d3d_bundle.as_ref().map(|b| (b, adapter_index));
+                    if let Ok(new_cap) =
+                        open_capture_source(&new_target, &profile, use_test_pattern, prev_d3d_pair)
+                    {
+                        let d3d_changed = match (&d3d_bundle, &new_cap.d3d_bundle) {
+                            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        capturer = new_cap.source;
+                        d3d_bundle = new_cap.d3d_bundle;
+                        adapter_index = new_cap.adapter_index;
+
                         let (nsw, nsh) = capturer.dimensions();
                         src_w = nsw;
                         src_h = nsh;
                         let (nw, nh) = profile.resolution.resolve(src_w, src_h);
-                        if nw != enc_w || nh != enc_h {
+                        if nw != enc_w || nh != enc_h || d3d_changed {
                             enc_w = nw;
                             enc_h = nh;
-                            if let Ok(new_enc) = VideoEncoder::new(EncoderConfig {
-                                width: enc_w,
-                                height: enc_h,
-                                fps: profile.fps,
-                                bitrate_kbps: profile.bitrate_kbps,
-                                max_bitrate_kbps: profile.max_bitrate_kbps,
-                                keyframe_interval_secs: profile.keyframe_interval_secs,
-                                low_latency: profile.low_latency,
-                                rate_control: profile.rate_control,
-                                codec_pref: profile.codec,
-                                force_backend,
-                            }) {
+                            if let Ok(new_enc) = VideoEncoder::new_with_d3d(
+                                EncoderConfig {
+                                    width: enc_w,
+                                    height: enc_h,
+                                    fps: profile.fps,
+                                    bitrate_kbps: profile.bitrate_kbps,
+                                    max_bitrate_kbps: profile.max_bitrate_kbps,
+                                    keyframe_interval_secs: profile.keyframe_interval_secs,
+                                    low_latency: profile.low_latency,
+                                    rate_control: profile.rate_control,
+                                    codec_pref: profile.codec,
+                                    force_backend,
+                                },
+                                d3d_bundle.clone(),
+                            ) {
                                 encoder = new_enc;
                             }
+                            if low_encoder.is_some() && d3d_changed {
+                                let (lw, lh, lfps, lkbps) =
+                                    compute_low_layer_params(enc_w, enc_h, &profile);
+                                if let Ok(new_low) = VideoEncoder::new_with_d3d(
+                                    EncoderConfig {
+                                        width: lw,
+                                        height: lh,
+                                        fps: lfps,
+                                        bitrate_kbps: lkbps,
+                                        max_bitrate_kbps: lkbps,
+                                        keyframe_interval_secs: 1,
+                                        low_latency: true,
+                                        rate_control: profile.rate_control,
+                                        codec_pref: profile.codec,
+                                        force_backend,
+                                    },
+                                    d3d_bundle.clone(),
+                                ) {
+                                    low_encoder = Some((lw, lh, lfps, new_low));
+                                }
+                            }
                         }
+                        gpu_zero_copy_enabled =
+                            capturer.supports_gpu_capture() && encoder.supports_d3d11_input();
                         force_kf = true;
                         force_low_kf = true;
                     }
@@ -1014,36 +1171,44 @@ fn run_video_capture_encode_thread(
                     let (nw, nh) = profile.resolution.resolve(src_w, src_h);
                     enc_w = nw;
                     enc_h = nh;
-                    if let Ok(new_enc) = VideoEncoder::new(EncoderConfig {
-                        width: enc_w,
-                        height: enc_h,
-                        fps: profile.fps,
-                        bitrate_kbps: profile.bitrate_kbps,
-                        max_bitrate_kbps: profile.max_bitrate_kbps,
-                        keyframe_interval_secs: profile.keyframe_interval_secs,
-                        low_latency: profile.low_latency,
-                        rate_control: profile.rate_control,
-                        codec_pref: profile.codec,
-                        force_backend,
-                    }) {
+                    if let Ok(new_enc) = VideoEncoder::new_with_d3d(
+                        EncoderConfig {
+                            width: enc_w,
+                            height: enc_h,
+                            fps: profile.fps,
+                            bitrate_kbps: profile.bitrate_kbps,
+                            max_bitrate_kbps: profile.max_bitrate_kbps,
+                            keyframe_interval_secs: profile.keyframe_interval_secs,
+                            low_latency: profile.low_latency,
+                            rate_control: profile.rate_control,
+                            codec_pref: profile.codec,
+                            force_backend,
+                        },
+                        d3d_bundle.clone(),
+                    ) {
                         encoder = new_enc;
+                        gpu_zero_copy_enabled =
+                            capturer.supports_gpu_capture() && encoder.supports_d3d11_input();
                         force_kf = true;
                     }
                     if low_encoder.is_some() {
                         let (lw, lh, lfps, lkbps) =
                             compute_low_layer_params(enc_w, enc_h, &profile);
-                        if let Ok(new_low) = VideoEncoder::new(EncoderConfig {
-                            width: lw,
-                            height: lh,
-                            fps: lfps,
-                            bitrate_kbps: lkbps,
-                            max_bitrate_kbps: lkbps,
-                            keyframe_interval_secs: 1,
-                            low_latency: true,
-                            rate_control: profile.rate_control,
-                            codec_pref: profile.codec,
-                            force_backend,
-                        }) {
+                        if let Ok(new_low) = VideoEncoder::new_with_d3d(
+                            EncoderConfig {
+                                width: lw,
+                                height: lh,
+                                fps: lfps,
+                                bitrate_kbps: lkbps,
+                                max_bitrate_kbps: lkbps,
+                                keyframe_interval_secs: 1,
+                                low_latency: true,
+                                rate_control: profile.rate_control,
+                                codec_pref: profile.codec,
+                                force_backend,
+                            },
+                            d3d_bundle.clone(),
+                        ) {
                             low_encoder = Some((lw, lh, lfps, new_low));
                             force_low_kf = true;
                         }
@@ -1055,106 +1220,169 @@ fn run_video_capture_encode_thread(
         let frame_interval = Duration::from_micros(1_000_000 / profile.fps.max(1) as u64);
         let tick_start = Instant::now();
 
-        match capturer.next_frame(16) {
-            Ok(Some(frame)) => {
-                if last_kf_at.elapsed() >= Duration::from_secs(profile.keyframe_interval_secs.max(1) as u64) {
-                    force_kf = true;
-                }
-                if frame.is_duplicate
-                    && !force_kf
-                    && last_encoded_at.elapsed() < Duration::from_millis(66)
-                {
-                    let elapsed = tick_start.elapsed();
-                    if elapsed < frame_interval {
-                        std::thread::sleep(frame_interval - elapsed);
+        if gpu_zero_copy_enabled && capturer.supports_gpu_capture() && encoder.supports_d3d11_input() {
+            match capturer.next_gpu_frame(16) {
+                Ok(Some(gpu_frame)) => {
+                    if last_kf_at.elapsed()
+                        >= Duration::from_secs(profile.keyframe_interval_secs.max(1) as u64)
+                    {
+                        force_kf = true;
                     }
-                    continue;
-                }
-                last_encoded_at = Instant::now();
-                match encoder.encode_bgra(&frame.bgra, frame.width, frame.height, frame.timestamp_us, force_kf) {
-                    Ok(packets) => {
-                        if !packets.is_empty() {
-                            force_kf = false;
+                    if gpu_frame.is_duplicate
+                        && !force_kf
+                        && last_encoded_at.elapsed() < Duration::from_millis(66)
+                    {
+                        let elapsed = tick_start.elapsed();
+                        if elapsed < frame_interval {
+                            std::thread::sleep(frame_interval - elapsed);
                         }
-                        for pkt in packets {
-                            if pkt.is_keyframe {
-                                last_kf_at = Instant::now();
-                            }
-                            let wire_codec = match pkt.codec {
-                                sxc_codec::CodecKind::H264 => WireVideoCodec::H264,
-                                sxc_codec::CodecKind::Hevc => WireVideoCodec::Hevc,
-                            };
-                            let msg = EncodedVideoMsg {
-                                tier: StreamQualityTier::High,
-                                header: VideoPacketHeader {
-                                    seq,
-                                    timestamp_us: pkt.timestamp_us,
-                                    codec: wire_codec,
-                                    width: enc_w as u16,
-                                    height: enc_h as u16,
-                                    is_keyframe: pkt.is_keyframe,
-                                    payload_len: pkt.data.len() as u32,
-                                },
-                                payload: pkt.data,
-                            };
-                            seq += 1;
-                            let _ = video_tx.try_send(msg);
+                        continue;
+                    }
+                    last_encoded_at = Instant::now();
+                    match encoder.encode_d3d11_texture(
+                        &gpu_frame.texture,
+                        gpu_frame.width,
+                        gpu_frame.height,
+                        gpu_frame.sdr_white_multiplier,
+                        gpu_frame.timestamp_us,
+                        force_kf,
+                    ) {
+                        Ok(packets) => {
+                            push_encoded_video_packets(
+                                packets,
+                                StreamQualityTier::High,
+                                enc_w,
+                                enc_h,
+                                &mut seq,
+                                &mut last_kf_at,
+                                &mut force_kf,
+                                &video_tx,
+                            );
+                        }
+                        Err(err) => {
+                            warn!("GPU Zero-Copy encode failed, falling back to CPU path: {err:#}");
+                            gpu_zero_copy_enabled = false;
                         }
                     }
-                    Err(err) => {
-                        warn!("Video encode error: {err:#}");
-                    }
-                }
 
-                // On-demand Low simulcast layer (only encodes when at least one viewer is on Low tier)
-                if let Some((lw, lh, lfps, low_enc)) = low_encoder.as_mut() {
-                    low_frame_skip_counter += 1;
-                    let stride = (profile.fps / (*lfps).max(1)).max(1) as u64;
-                    if low_frame_skip_counter.is_multiple_of(stride) || force_low_kf {
-                        if last_low_kf_at.elapsed() >= Duration::from_secs(2) {
-                            force_low_kf = true;
-                        }
-                        if let Ok(packets) = low_enc.encode_bgra(
-                            &frame.bgra,
-                            frame.width,
-                            frame.height,
-                            frame.timestamp_us,
-                            force_low_kf,
-                        ) {
-                            if !packets.is_empty() {
-                                force_low_kf = false;
-                            }
-                            for pkt in packets {
-                                if pkt.is_keyframe {
-                                    last_low_kf_at = Instant::now();
+                    // On-demand Low Simulcast layer on GPU (reuses HDR-tonemapped SDR texture with 0% CPU pixel work)
+                    if gpu_zero_copy_enabled {
+                        if let Some((lw, lh, lfps, low_enc)) = low_encoder.as_mut() {
+                            low_frame_skip_counter += 1;
+                            let stride = (profile.fps / (*lfps).max(1)).max(1) as u64;
+                            if low_frame_skip_counter.is_multiple_of(stride) || force_low_kf {
+                                if last_low_kf_at.elapsed() >= Duration::from_secs(2) {
+                                    force_low_kf = true;
                                 }
-                                let wire_codec = match pkt.codec {
-                                    sxc_codec::CodecKind::H264 => WireVideoCodec::H264,
-                                    sxc_codec::CodecKind::Hevc => WireVideoCodec::Hevc,
-                                };
-                                let msg = EncodedVideoMsg {
-                                    tier: StreamQualityTier::Low,
-                                    header: VideoPacketHeader {
-                                        seq: low_seq,
-                                        timestamp_us: pkt.timestamp_us,
-                                        codec: wire_codec,
-                                        width: *lw as u16,
-                                        height: *lh as u16,
-                                        is_keyframe: pkt.is_keyframe,
-                                        payload_len: pkt.data.len() as u32,
-                                    },
-                                    payload: pkt.data,
-                                };
-                                low_seq += 1;
-                                let _ = video_tx.try_send(msg);
+                                let low_src = encoder
+                                    .last_sdr_texture()
+                                    .unwrap_or_else(|| gpu_frame.texture.clone());
+                                if low_enc.supports_d3d11_input() {
+                                    if let Ok(packets) = low_enc.encode_d3d11_texture(
+                                        &low_src,
+                                        gpu_frame.width,
+                                        gpu_frame.height,
+                                        gpu_frame.sdr_white_multiplier,
+                                        gpu_frame.timestamp_us,
+                                        force_low_kf,
+                                    ) {
+                                        push_encoded_video_packets(
+                                            packets,
+                                            StreamQualityTier::Low,
+                                            *lw,
+                                            *lh,
+                                            &mut low_seq,
+                                            &mut last_low_kf_at,
+                                            &mut force_low_kf,
+                                            &video_tx,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!("GPU screen capture error: {err:#}");
                 }
             }
-            Ok(None) => {}
-            Err(err) => {
-                warn!("Screen capture error: {err:#}");
+        } else {
+            match capturer.next_frame(16) {
+                Ok(Some(frame)) => {
+                    if last_kf_at.elapsed()
+                        >= Duration::from_secs(profile.keyframe_interval_secs.max(1) as u64)
+                    {
+                        force_kf = true;
+                    }
+                    if frame.is_duplicate
+                        && !force_kf
+                        && last_encoded_at.elapsed() < Duration::from_millis(66)
+                    {
+                        let elapsed = tick_start.elapsed();
+                        if elapsed < frame_interval {
+                            std::thread::sleep(frame_interval - elapsed);
+                        }
+                        continue;
+                    }
+                    last_encoded_at = Instant::now();
+                    match encoder.encode_bgra(
+                        &frame.bgra,
+                        frame.width,
+                        frame.height,
+                        frame.timestamp_us,
+                        force_kf,
+                    ) {
+                        Ok(packets) => {
+                            push_encoded_video_packets(
+                                packets,
+                                StreamQualityTier::High,
+                                enc_w,
+                                enc_h,
+                                &mut seq,
+                                &mut last_kf_at,
+                                &mut force_kf,
+                                &video_tx,
+                            );
+                        }
+                        Err(err) => {
+                            warn!("Video encode error: {err:#}");
+                        }
+                    }
+
+                    // On-demand Low simulcast layer (only encodes when at least one viewer is on Low tier)
+                    if let Some((lw, lh, lfps, low_enc)) = low_encoder.as_mut() {
+                        low_frame_skip_counter += 1;
+                        let stride = (profile.fps / (*lfps).max(1)).max(1) as u64;
+                        if low_frame_skip_counter.is_multiple_of(stride) || force_low_kf {
+                            if last_low_kf_at.elapsed() >= Duration::from_secs(2) {
+                                force_low_kf = true;
+                            }
+                            if let Ok(packets) = low_enc.encode_bgra(
+                                &frame.bgra,
+                                frame.width,
+                                frame.height,
+                                frame.timestamp_us,
+                                force_low_kf,
+                            ) {
+                                push_encoded_video_packets(
+                                    packets,
+                                    StreamQualityTier::Low,
+                                    *lw,
+                                    *lh,
+                                    &mut low_seq,
+                                    &mut last_low_kf_at,
+                                    &mut force_low_kf,
+                                    &video_tx,
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!("Screen capture error: {err:#}");
+                }
             }
         }
 
