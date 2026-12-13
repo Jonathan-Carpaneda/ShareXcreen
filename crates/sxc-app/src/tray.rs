@@ -411,6 +411,12 @@ impl SystemTray {
         self.quit_requested.load(Ordering::SeqCst)
     }
 
+    /// Marks the application as intentionally quitting (e.g., handing off to `Updater.exe`)
+    /// so `minimize_to_tray` does not intercept and cancel the close request.
+    pub fn request_quit(&self) {
+        self.quit_requested.store(true, Ordering::SeqCst);
+    }
+
     /// Removes the tray icon and cleanly exits the tray thread (idempotent).
     pub fn shutdown(&mut self) {
         if self.shut_down.swap(true, Ordering::SeqCst) {

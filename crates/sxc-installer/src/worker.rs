@@ -8,10 +8,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use crate::windows_ops::{
-    cargo_bin_dir, create_shortcut, desktop_shortcut_path, github_zip_url, has_git,
-    read_workspace_version_from_cargo_toml, register_uninstall_entry,
-    request_running_sharexcreen_exit, resolve_cargo_path, set_autostart, start_menu_shortcut_path,
-    wait_for_process_exit, APP_VERSION, CREATE_NO_WINDOW,
+    cargo_bin_dir, create_shortcut, desktop_shortcut_path, force_kill_sharexcreen_processes,
+    github_zip_url, has_git, read_workspace_version_from_cargo_toml, register_uninstall_entry,
+    replace_binary_safe, request_running_sharexcreen_exit, resolve_cargo_path, set_autostart,
+    start_menu_shortcut_path, wait_for_process_exit, APP_VERSION, CREATE_NO_WINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -88,24 +88,21 @@ pub fn spawn_install_worker(
 
 fn copy_with_retry(src: &Path, dst: &Path) -> Result<()> {
     let mut last_err = None;
-    for attempt in 0..24 {
-        match std::fs::copy(src, dst) {
-            Ok(_) => return Ok(()),
+    for attempt in 0..20 {
+        match replace_binary_safe(src, dst) {
+            Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = Some(e);
-                if attempt == 2 {
+                if attempt == 1 {
                     request_running_sharexcreen_exit();
+                } else if attempt == 5 {
+                    force_kill_sharexcreen_processes();
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
     }
-    Err(last_err.unwrap()).with_context(|| {
-        format!(
-            "Falha ao copiar executável para {} (feche o ShareXcreen e tente novamente).",
-            dst.display()
-        )
-    })
+    Err(last_err.unwrap())
 }
 
 fn run_install(
@@ -162,13 +159,24 @@ fn run_install(
     );
     emit(tx, ctx, InstallEvent::Progress(0.28));
 
-    // 3. Build sharexcreen.exe (and Updater.exe during fresh install)
+    // 3. Build sharexcreen.exe and Updater.exe
     emit(tx, ctx, InstallEvent::Stage(InstallStage::CompilingApp));
-    build_release_binaries(&cargo_exe, &src_dir, !opts.is_update, tx, ctx)?;
+    build_release_binaries(&cargo_exe, &src_dir, true, tx, ctx)?;
     emit(tx, ctx, InstallEvent::Progress(0.86));
 
     // 4. Copy binaries & clean temporary build cache
     emit(tx, ctx, InstallEvent::Stage(InstallStage::InstallingFiles));
+    for old_name in [
+        "sharexcreen.exe.old",
+        "Updater.exe.old",
+        "Uninstall-ShareXcreen.exe.old",
+    ] {
+        let old_path = opts.install_dir.join(old_name);
+        if old_path.exists() {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+
     let release_dir = src_dir.join("target").join("release");
     let built_exe = release_dir.join("sharexcreen.exe");
     if !built_exe.is_file() {
@@ -188,19 +196,17 @@ fn run_install(
 
     let uninstaller_exe = opts.install_dir.join("Uninstall-ShareXcreen.exe");
     let updater_exe = opts.install_dir.join("Updater.exe");
-    if !opts.is_update {
-        let built_updater = release_dir.join("Updater.exe");
-        if built_updater.is_file() {
-            let _ = std::fs::copy(&built_updater, &updater_exe);
-        } else if let Ok(self_exe) = std::env::current_exe() {
-            if self_exe != updater_exe {
-                let _ = std::fs::copy(&self_exe, &updater_exe);
-            }
+    let built_updater = release_dir.join("Updater.exe");
+    if built_updater.is_file() {
+        let _ = replace_binary_safe(&built_updater, &updater_exe);
+    } else if let Ok(self_exe) = std::env::current_exe() {
+        if self_exe != updater_exe {
+            let _ = replace_binary_safe(&self_exe, &updater_exe);
         }
-        if let Ok(self_exe) = std::env::current_exe() {
-            if self_exe != uninstaller_exe {
-                let _ = std::fs::copy(&self_exe, &uninstaller_exe);
-            }
+    }
+    if let Ok(self_exe) = std::env::current_exe() {
+        if self_exe != uninstaller_exe {
+            let _ = replace_binary_safe(&self_exe, &uninstaller_exe);
         }
     }
 

@@ -3785,6 +3785,7 @@ impl ShareXcreenApp {
     fn start_app_update(&mut self, ctx: &egui::Context, tag: &str) {
         match launch_updater_exe(tag) {
             Ok(()) => {
+                self.tray.request_quit();
                 self.finish_exit();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

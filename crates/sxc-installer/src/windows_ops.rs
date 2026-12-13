@@ -137,6 +137,48 @@ pub fn request_running_sharexcreen_exit() {
     }
 }
 
+pub fn force_kill_sharexcreen_processes() {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "sharexcreen.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+/// Safely replaces a Windows executable even if the target is temporarily locked,
+/// falling back to renaming the old binary aside (`*.exe.old`) before copying the new one.
+pub fn replace_binary_safe(src: &Path, dst: &Path) -> Result<()> {
+    let backup = dst.with_extension("exe.old");
+    if backup.exists() {
+        let _ = std::fs::remove_file(&backup);
+    }
+    if std::fs::copy(src, dst).is_ok() {
+        return Ok(());
+    }
+    if dst.exists() && std::fs::rename(dst, &backup).is_ok() {
+        match std::fs::copy(src, dst) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&backup);
+                return Ok(());
+            }
+            Err(copy_err) => {
+                let _ = std::fs::rename(&backup, dst);
+                return Err(copy_err).with_context(|| {
+                    format!(
+                        "Falha ao copiar executável para {} após mover versão anterior.",
+                        dst.display()
+                    )
+                });
+            }
+        }
+    }
+    std::fs::copy(src, dst).map(|_| ()).with_context(|| {
+        format!(
+            "Falha ao copiar executável para {} (feche o ShareXcreen e tente novamente).",
+            dst.display()
+        )
+    })
+}
+
 pub fn read_workspace_version_from_cargo_toml(src_dir: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(src_dir.join("Cargo.toml")).ok()?;
     let mut in_pkg = false;
@@ -443,6 +485,27 @@ mod tests {
         // Shell Link Binary File Format header starts with HeaderSize = 0x0000004C
         assert!(bytes.len() > 76);
         assert_eq!(&bytes[0..4], &[0x4C, 0x00, 0x00, 0x00]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn replace_binary_safe_replaces_existing_file_cleanly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sxc_replace_bin_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+
+        let src = tmp.join("new.exe");
+        let dst = tmp.join("app.exe");
+        std::fs::write(&dst, b"old-binary").unwrap();
+        std::fs::write(&src, b"new-binary").unwrap();
+
+        replace_binary_safe(&src, &dst).expect("replace_binary_safe should succeed");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-binary");
+        assert!(!dst.with_extension("exe.old").exists());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
