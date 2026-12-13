@@ -47,7 +47,7 @@
 
 ### Atualização Integrada (`Updater.exe`)
 - O ShareXcreen verifica automaticamente novas releases no GitHub (exibindo um banner discreto no topo e um painel dedicado em **Hardware → Versão & Atualizações**).
-- Ao clicar em **Atualizar**, o **`Updater.exe`** encerra a instância ativa com segurança (inclusive quando minimizada na bandeja), baixa/compila a versão mais recente, substitui os binários (incluindo auto-atualização do próprio updater) e reabre o app pronto para uso.
+- Ao clicar em **Atualizar**, o **`Updater.exe`** encerra a instância ativa com segurança, baixa/compila a versão mais recente, substitui os binários (incluindo auto-atualização do próprio updater) e reabre o app pronto para uso.
 
 ### Desinstalação
 - Utilize **`Uninstall-ShareXcreen.exe`** na pasta de instalação ou abra **Aplicativos Instalados** no Windows. É possível remover apenas os binários/atalhos mantendo conta e amigos salvos, ou apagar tudo por completo.
@@ -74,7 +74,7 @@ flowchart LR
     Dec --> GL["Shader OpenGL NV12 (Espectador)"]
 ```
 
-### Rede Mesh P2P Integrada (Sem Radmin ou VPN Terceira)
+### Rede Mesh P2P Integrada
 O ShareXcreen não exige instalação de adaptadores de rede virtuais nem programas externos:
 - **Conexão direta P2P (Iroh QUIC):** realiza *UDP hole-punching* automático para conectar amigo a amigo diretamente, sem servidor intermediário de vídeo.
 - **Descoberta em Rede Local (LAN Beacon):** amigos na mesma rede local se encontram instantaneamente com latência de ~1 ms.
