@@ -26,6 +26,7 @@ pub struct ViewerConfig {
     pub start_muted: bool,
     pub avatar_png: Option<Vec<u8>>,
     pub secret_key: Option<[u8; 32]>,
+    pub connect_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,7 +198,28 @@ async fn run_viewer(
     .await
     .context("Failed to bind viewer VpnNode")?;
 
-    let peer = vpn.join_room(&ticket, &config.password).await?;
+    let peer = match config.connect_timeout {
+        Some(timeout) => {
+            match tokio::time::timeout(timeout, vpn.join_room(&ticket, &config.password)).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    vpn.close().await;
+                    return Err(e);
+                }
+                Err(_) => {
+                    vpn.close().await;
+                    return Err(anyhow::anyhow!("Tempo limite ao conectar ao host."));
+                }
+            }
+        }
+        None => match vpn.join_room(&ticket, &config.password).await {
+            Ok(p) => p,
+            Err(e) => {
+                vpn.close().await;
+                return Err(e);
+            }
+        },
+    };
     let conn = peer.connection;
     let mut ctrl_send = peer.ctrl_send;
     let mut ctrl_recv = peer.ctrl_recv;

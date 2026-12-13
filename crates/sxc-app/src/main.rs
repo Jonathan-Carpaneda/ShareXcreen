@@ -304,6 +304,7 @@ async fn run_headless_viewer(ticket: String, password: String) -> Result<()> {
         start_muted: false,
         avatar_png: None,
         secret_key: None,
+        connect_timeout: None,
     })
     .await?;
 

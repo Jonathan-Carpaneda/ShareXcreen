@@ -42,6 +42,7 @@ use crate::widgets::{
     browser_stream_tab, glass_card, hero_action_button, ios_toggle, paint_avatar_circle,
     paint_dynamic_toast, paint_speaker_icon, paint_viewer_idle_hero, paint_watchers_overlay,
     segmented_pill_bar, status_pill, status_pill_colored, theme_toggle_button, BrowserTabAction,
+    BrowserTabStatus,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +151,17 @@ fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Returns true when the host explicitly rejected authentication or revoked the viewer's invite,
+/// meaning automatic reconnection should stop instead of retrying.
+fn is_auth_rejection_reason(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("acesso negado")
+        || lower.contains("não foi convidado")
+        || lower.contains("senha da sala incorreta")
+        || lower.contains("autenticação recusada")
+        || lower.contains("mesma chave ed25519")
+}
+
 struct ViewerTabState {
     id: u64,
     title: String,
@@ -167,6 +179,15 @@ struct ViewerTabState {
     local_ephemeral_pk: Option<[u8; 32]>,
     video_texture: Option<egui::TextureHandle>,
     last_frame_seq: u64,
+    host_public_key: Option<[u8; 32]>,
+    is_self_stream: bool,
+    reconnect_ticket: String,
+    reconnect_password: String,
+    auto_reconnect: bool,
+    is_connected: bool,
+    was_connected_once: bool,
+    disconnected_at_ms: u64,
+    next_reconnect_at: Option<std::time::Instant>,
 }
 
 pub fn launch_gui() -> Result<()> {
@@ -488,7 +509,7 @@ impl ShareXcreenApp {
 
     fn is_live(&self) -> bool {
         self.host_session.is_some()
-            || self.viewer_tabs.iter().any(|t| t.session.is_some())
+            || self.viewer_tabs.iter().any(|t| t.is_connected)
     }
 
     fn set_viewer_fullscreen(&mut self, ctx: &egui::Context, enabled: bool) {
@@ -753,6 +774,7 @@ impl ShareXcreenApp {
     fn poll_viewer_events(&mut self, ctx: &egui::Context) {
         let mut toast_msg: Option<(String, ToastKind)> = None;
         let mut exit_fullscreen = false;
+        let mut allowlist_dirty = false;
         let active_watch_id = match self.tab {
             AppTab::WatchStream(id) => Some(id),
             _ => None,
@@ -780,8 +802,16 @@ impl ShareXcreenApp {
                                 profile.name
                             );
                             vt.status = "Recebendo transmissão ao vivo".to_string();
-                            toast_msg =
-                                Some((format!("Conectado a {host_name}"), ToastKind::Success));
+                            vt.is_connected = true;
+                            vt.last_frame_seq = 0;
+                            vt.next_reconnect_at = None;
+                            let msg = if vt.was_connected_once {
+                                format!("Reconectado a {host_name}!")
+                            } else {
+                                format!("Conectado a {host_name}")
+                            };
+                            vt.was_connected_once = true;
+                            toast_msg = Some((msg, ToastKind::Success));
                             sync_audio = true;
                         }
                         ViewerEvent::RosterUpdated(roster) => {
@@ -794,9 +824,43 @@ impl ShareXcreenApp {
                             vt.stats = st;
                         }
                         ViewerEvent::Disconnected(reason) => {
-                            vt.status = reason.clone();
-                            toast_msg = Some((reason, ToastKind::Warning));
+                            let was_connected = vt.is_connected;
                             drop_session = true;
+                            if is_auth_rejection_reason(&reason) {
+                                vt.auto_reconnect = false;
+                                vt.status = reason.clone();
+                                toast_msg = Some((reason, ToastKind::Warning));
+                            } else if vt.auto_reconnect {
+                                if was_connected {
+                                    vt.disconnected_at_ms = LanBeacon::now_ms();
+                                    vt.next_reconnect_at = Some(
+                                        std::time::Instant::now() + Duration::from_millis(1_500),
+                                    );
+                                    toast_msg = Some((
+                                        format!(
+                                            "Transmissão de {} encerrada — aguardando voltar...",
+                                            vt.title
+                                        ),
+                                        ToastKind::Info,
+                                    ));
+                                } else {
+                                    vt.next_reconnect_at = Some(
+                                        std::time::Instant::now() + Duration::from_millis(2_500),
+                                    );
+                                }
+                                vt.status = if vt.is_self_stream {
+                                    "Transmissão encerrada — aguardando você transmitir novamente..."
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "Transmissão encerrada — aguardando {} voltar ao vivo...",
+                                        vt.title
+                                    )
+                                };
+                            } else {
+                                vt.status = reason.clone();
+                                toast_msg = Some((reason, ToastKind::Warning));
+                            }
                         }
                     }
                 }
@@ -805,6 +869,7 @@ impl ShareXcreenApp {
                     let is_active = active_watch_id == Some(vt.id);
                     viewer.set_audio_volume(vt.volume);
                     viewer.set_audio_muted(!is_active || vt.muted);
+                    viewer.set_quality_preference(vt.quality_pref);
                     if is_active {
                         self.fullscreen_last_pointer_move = Some(std::time::Instant::now());
                         self.viewer_hud_spring.snap(1.0);
@@ -833,13 +898,22 @@ impl ShareXcreenApp {
 
             if drop_session {
                 vt.session = None;
+                vt.is_connected = false;
                 vt.connected_label.clear();
                 vt.roster.clear();
                 vt.video_texture = None;
+                vt.last_frame_seq = 0;
+                if let Some(eph_pk) = vt.local_ephemeral_pk.take() {
+                    self.local_self_viewer_keys.remove(&eph_pk);
+                    allowlist_dirty = true;
+                }
                 if active_watch_id == Some(vt.id) && self.viewer_fullscreen {
                     exit_fullscreen = true;
                 }
             }
+        }
+        if allowlist_dirty {
+            self.apply_live_allowlist_if_hosting();
         }
         if exit_fullscreen {
             self.set_viewer_fullscreen(ctx, false);
@@ -847,6 +921,135 @@ impl ShareXcreenApp {
 
         if let Some((msg, kind)) = toast_msg {
             self.toast.show(msg, kind, 2.8);
+        }
+
+        self.tick_viewer_auto_reconnects();
+    }
+
+    fn freshest_ticket_for_host(&self, host_pk: Option<[u8; 32]>, fallback_ticket: &str, min_ts_ms: u64) -> String {
+        if let Some(pk) = host_pk {
+            if let Ok(guard) = self.lan_rooms.try_read() {
+                let mut best: Option<&LanBeacon> = None;
+                for beacon in guard.values() {
+                    if beacon.timestamp_ms < min_ts_ms {
+                        continue;
+                    }
+                    if let Ok(parsed) = RoomTicket::decode(&beacon.ticket) {
+                        if *parsed.endpoint_addr.id.as_bytes() == pk
+                            && best.is_none_or(|b| beacon.timestamp_ms > b.timestamp_ms)
+                        {
+                            best = Some(beacon);
+                        }
+                    }
+                }
+                if let Some(b) = best {
+                    return b.ticket.clone();
+                }
+            }
+        }
+
+        if let Ok(parsed) = RoomTicket::decode(fallback_ticket) {
+            if let Ok(stripped) = parsed.without_stale_addrs().encode() {
+                return stripped;
+            }
+        }
+        fallback_ticket.to_string()
+    }
+
+    fn tick_viewer_auto_reconnects(&mut self) {
+        let now = std::time::Instant::now();
+        for idx in 0..self.viewer_tabs.len() {
+            let needs_reconnect = {
+                let vt = &self.viewer_tabs[idx];
+                vt.session.is_none()
+                    && vt.auto_reconnect
+                    && vt.next_reconnect_at.is_none_or(|t| now >= t)
+            };
+            if !needs_reconnect {
+                continue;
+            }
+
+            if self.viewer_tabs[idx].is_self_stream {
+                if self.host_session.is_none() || self.host_ticket.is_empty() {
+                    continue;
+                }
+                let eph_sk = generate_secret_key();
+                let eph_pk = derive_public_key_bytes(&eph_sk);
+                self.local_self_viewer_keys.insert(eph_pk);
+                self.apply_live_allowlist_if_hosting();
+
+                let ticket = self.host_ticket.clone();
+                let password = self.host_session_token.clone();
+                let start_muted = self.viewer_tabs[idx].muted;
+                let cfg = ViewerConfig {
+                    peer_name: self.account.nickname.clone(),
+                    ticket: ticket.clone(),
+                    password: password.clone(),
+                    vpn_mode: VpnMode::InternetAndLan,
+                    enable_audio_playback: true,
+                    start_muted,
+                    avatar_png: self.account.avatar_png.clone(),
+                    secret_key: Some(eph_sk),
+                    connect_timeout: Some(Duration::from_secs(6)),
+                };
+                match self.rt().block_on(ViewerSession::connect(cfg)) {
+                    Ok(sess) => {
+                        let vt = &mut self.viewer_tabs[idx];
+                        vt.local_ephemeral_pk = Some(eph_pk);
+                        vt.reconnect_ticket = ticket;
+                        vt.reconnect_password = password;
+                        vt.session = Some(sess);
+                        vt.is_connected = false;
+                        vt.last_frame_seq = 0;
+                        vt.status = "Reconectando à sua transmissão...".to_string();
+                    }
+                    Err(_) => {
+                        self.local_self_viewer_keys.remove(&eph_pk);
+                        self.apply_live_allowlist_if_hosting();
+                        let vt = &mut self.viewer_tabs[idx];
+                        vt.local_ephemeral_pk = None;
+                        vt.next_reconnect_at = Some(now + Duration::from_millis(2_500));
+                    }
+                }
+            } else {
+                let (host_pk, fallback_ticket, password, min_ts_ms, start_muted, title) = {
+                    let vt = &self.viewer_tabs[idx];
+                    (
+                        vt.host_public_key,
+                        vt.reconnect_ticket.clone(),
+                        vt.reconnect_password.clone(),
+                        vt.disconnected_at_ms,
+                        vt.muted,
+                        vt.title.clone(),
+                    )
+                };
+                let ticket = self.freshest_ticket_for_host(host_pk, &fallback_ticket, min_ts_ms);
+                let cfg = ViewerConfig {
+                    peer_name: self.account.nickname.clone(),
+                    ticket: ticket.clone(),
+                    password,
+                    vpn_mode: VpnMode::InternetAndLan,
+                    enable_audio_playback: true,
+                    start_muted,
+                    avatar_png: self.account.avatar_png.clone(),
+                    secret_key: self.unlocked_secret_key,
+                    connect_timeout: Some(Duration::from_secs(6)),
+                };
+                match self.rt().block_on(ViewerSession::connect(cfg)) {
+                    Ok(sess) => {
+                        let vt = &mut self.viewer_tabs[idx];
+                        vt.reconnect_ticket = ticket;
+                        vt.session = Some(sess);
+                        vt.is_connected = false;
+                        vt.last_frame_seq = 0;
+                        vt.status = format!("Aguardando {title} voltar ao vivo...");
+                    }
+                    Err(_) => {
+                        self.viewer_tabs[idx].next_reconnect_at =
+                            Some(now + Duration::from_millis(2_500));
+                    }
+                }
+            }
         }
     }
 
@@ -861,24 +1064,41 @@ impl ShareXcreenApp {
         };
 
         let decoded_ticket = RoomTicket::decode(&bundle.ticket).ok();
+        let host_public_key = decoded_ticket
+            .as_ref()
+            .map(|t| *t.endpoint_addr.id.as_bytes());
         let own_pk = self
             .unlocked_secret_key
             .as_ref()
             .map(derive_public_key_bytes);
         let is_self_stream = self.host_session.is_some()
-            && own_pk.is_some_and(|pk| {
-                decoded_ticket
-                    .as_ref()
-                    .is_some_and(|t| *t.endpoint_addr.id.as_bytes() == pk)
-            });
+            && own_pk.is_some_and(|pk| host_public_key == Some(pk));
 
         if is_self_stream {
-            if let Some(existing_id) = self
+            if let Some(idx) = self.viewer_tabs.iter().position(|t| t.is_self_stream) {
+                let existing_id = self.viewer_tabs[idx].id;
+                if self.viewer_tabs[idx].session.is_none() {
+                    self.viewer_tabs[idx].auto_reconnect = true;
+                    self.viewer_tabs[idx].next_reconnect_at = None;
+                    self.tick_viewer_auto_reconnects();
+                }
+                self.switch_tab(AppTab::WatchStream(existing_id), ctx);
+                return;
+            }
+        } else if let Some(hpk) = host_public_key {
+            if let Some(idx) = self
                 .viewer_tabs
                 .iter()
-                .find(|t| t.local_ephemeral_pk.is_some() && t.session.is_some())
-                .map(|t| t.id)
+                .position(|t| !t.is_self_stream && t.host_public_key == Some(hpk))
             {
+                let existing_id = self.viewer_tabs[idx].id;
+                self.viewer_tabs[idx].reconnect_ticket = bundle.ticket.clone();
+                self.viewer_tabs[idx].reconnect_password = bundle.token.clone();
+                self.viewer_tabs[idx].auto_reconnect = true;
+                self.viewer_tabs[idx].next_reconnect_at = None;
+                if self.viewer_tabs[idx].session.is_none() {
+                    self.tick_viewer_auto_reconnects();
+                }
                 self.switch_tab(AppTab::WatchStream(existing_id), ctx);
                 return;
             }
@@ -907,13 +1127,14 @@ impl ShareXcreenApp {
 
         let cfg = ViewerConfig {
             peer_name: self.account.nickname.clone(),
-            ticket: bundle.ticket,
-            password,
+            ticket: bundle.ticket.clone(),
+            password: password.clone(),
             vpn_mode: VpnMode::InternetAndLan,
             enable_audio_playback: true,
             start_muted: true,
             avatar_png: self.account.avatar_png.clone(),
             secret_key,
+            connect_timeout: None,
         };
 
         match self.rt().block_on(ViewerSession::connect(cfg)) {
@@ -941,6 +1162,15 @@ impl ShareXcreenApp {
                     local_ephemeral_pk,
                     video_texture: None,
                     last_frame_seq: 0,
+                    host_public_key,
+                    is_self_stream,
+                    reconnect_ticket: bundle.ticket,
+                    reconnect_password: password,
+                    auto_reconnect: true,
+                    is_connected: false,
+                    was_connected_once: false,
+                    disconnected_at_ms: 0,
+                    next_reconnect_at: None,
                 });
                 self.viewer_invite_input.clear();
                 self.fullscreen_last_pointer_move = Some(std::time::Instant::now());
@@ -1326,21 +1556,28 @@ impl ShareXcreenApp {
                 ui.separator();
 
                 // Browser-style top tabs: host circular avatar + name + integrated X
-                let tabs_meta: Vec<(u64, String, bool, Option<Vec<u8>>)> = self
+                let tabs_meta: Vec<(u64, String, BrowserTabStatus, Option<Vec<u8>>)> = self
                     .viewer_tabs
                     .iter()
                     .map(|t| {
+                        let status = if t.is_connected {
+                            BrowserTabStatus::Live
+                        } else if t.session.is_some() || t.auto_reconnect {
+                            BrowserTabStatus::Connecting
+                        } else {
+                            BrowserTabStatus::Offline
+                        };
                         (
                             t.id,
                             t.title.clone(),
-                            t.session.is_some(),
+                            status,
                             t.host_avatar_png.clone(),
                         )
                     })
                     .collect();
                 let mut switch_to_watch: Option<u64> = None;
                 let mut close_id: Option<u64> = None;
-                for (id, title, is_online, avatar) in tabs_meta {
+                for (id, title, tab_status, avatar) in tabs_meta {
                     let is_active = self.tab == AppTab::WatchStream(id);
                     match browser_stream_tab(
                         ui,
@@ -1350,7 +1587,7 @@ impl ShareXcreenApp {
                         avatar.as_deref(),
                         &mut self.avatar_cache,
                         is_active,
-                        is_online,
+                        tab_status,
                         time,
                         theme,
                     ) {
@@ -1792,7 +2029,9 @@ impl ShareXcreenApp {
                             theme,
                         ) {
                             let allow_set = self.current_allowed_friend_keys();
-                            self.host_session_token = generate_session_token();
+                            if self.host_session_token.is_empty() {
+                                self.host_session_token = generate_session_token();
+                            }
                             let profile = self.effective_profile();
                             let capture_target = self.effective_capture_target();
                             let cfg = HostConfig {
@@ -3451,6 +3690,8 @@ impl ShareXcreenApp {
                     }
                     if logout_resp.clicked() {
                         self.shutdown_all_sessions();
+                        self.host_session_token.clear();
+                        self.viewer_tabs.clear();
                         clear_dpapi_secret(&default_session_path());
                         self.unlocked_secret_key = None;
                         self.show_profile_popover = false;
@@ -3767,12 +4008,19 @@ impl eframe::App for ShareXcreenApp {
             || !self.viewer_cta_spring.is_settled()
             || !self.viewer_hud_spring.is_settled();
 
+        let has_reconnecting_tab = self
+            .viewer_tabs
+            .iter()
+            .any(|t| t.auto_reconnect && !t.is_connected);
+
         if !self.window_hidden {
             if animating || in_fullscreen || matches!(self.tab, AppTab::WatchStream(_)) {
                 ctx.request_repaint_after(Duration::from_millis(16));
-            } else if self.is_live() {
+            } else if self.is_live() || has_reconnecting_tab {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
+        } else if has_reconnecting_tab {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
 
         if !in_fullscreen {
@@ -3878,5 +4126,17 @@ mod tests {
         assert_eq!(parse_volume_percent_input("250"), Some(200));
         assert_eq!(parse_volume_percent_input(""), None);
         assert_eq!(parse_volume_percent_input("abc"), None);
+    }
+
+    #[test]
+    fn auth_rejection_classifier_distinguishes_fatal_from_host_stop() {
+        assert!(is_auth_rejection_reason(
+            "Acesso negado: você não foi convidado para esta transmissão."
+        ));
+        assert!(is_auth_rejection_reason("Senha da sala incorreta."));
+        assert!(is_auth_rejection_reason("Autenticação recusada pelo host."));
+        assert!(!is_auth_rejection_reason("Host encerrou o compartilhamento."));
+        assert!(!is_auth_rejection_reason("Conexão com o host foi encerrada."));
+        assert!(!is_auth_rejection_reason("Tempo limite ao conectar ao host."));
     }
 }

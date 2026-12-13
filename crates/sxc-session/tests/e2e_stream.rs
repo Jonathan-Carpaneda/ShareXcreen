@@ -60,6 +60,7 @@ async fn end_to_end_host_and_viewer_stream_video_and_audio_over_iroh() {
         start_muted: false,
         avatar_png: Some(fake_avatar.clone()),
         secret_key: None,
+        connect_timeout: None,
     })
     .await
     .expect("ViewerSession::connect failed");
@@ -226,6 +227,7 @@ async fn invite_only_and_per_viewer_quality_tier_switching() {
         start_muted: false,
         avatar_png: None,
         secret_key: Some(stranger_sk),
+        connect_timeout: None,
     })
     .await
     .unwrap();
@@ -256,6 +258,7 @@ async fn invite_only_and_per_viewer_quality_tier_switching() {
         start_muted: false,
         avatar_png: None,
         secret_key: Some(friend_sk),
+        connect_timeout: None,
     })
     .await
     .unwrap();
@@ -346,6 +349,7 @@ async fn host_self_watch_via_ephemeral_key_streams_and_revokes_cleanly() {
         start_muted: false,
         avatar_png: Some(fake_host_avatar.clone()),
         secret_key: Some(eph_sk),
+        connect_timeout: None,
     })
     .await
     .unwrap();
@@ -396,4 +400,176 @@ async fn host_self_watch_via_ephemeral_key_streams_and_revokes_cleanly() {
 
     viewer.stop().await;
     host.stop().await;
+}
+
+#[tokio::test]
+async fn viewer_reconnects_cleanly_after_host_stops_and_restarts_stream() {
+    let host_sk = [0x51u8; 32];
+    let friend_sk = [0x52u8; 32];
+    let (friend_pk_hex, _) = derive_identity_from_secret(&friend_sk);
+    let friend_pk = parse_hex_32(&friend_pk_hex).unwrap();
+    let allowed = HashSet::from([friend_pk]);
+    let session_password = "reconnect-session-token".to_string();
+
+    let mut profile = SharingProfile::by_id("bandwidth_saver").unwrap();
+    profile.fps = 30;
+
+    let mut host1 = HostSession::start(HostConfig {
+        peer_name: "ReconnectHost".to_string(),
+        room_name: "ReconnectHost".to_string(),
+        password: session_password.clone(),
+        capture_target: CaptureTarget::Monitor(0),
+        profile: profile.clone(),
+        force_backend: None,
+        use_test_pattern: true,
+        vpn_mode: VpnMode::LocalOnly,
+        enable_lan_beacon: false,
+        inject_test_audio: false,
+        secret_key: Some(host_sk),
+        allowed_friend_keys: Some(allowed.clone()),
+        avatar_png: None,
+    })
+    .await
+    .unwrap();
+
+    let ticket1 = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match host1.recv_event().await.unwrap() {
+                HostEvent::RoomReady { ticket, .. } => break ticket,
+                HostEvent::Error(e) => panic!("Host1 error: {e}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut viewer1 = ViewerSession::connect(ViewerConfig {
+        peer_name: "ReconnectFriend".to_string(),
+        ticket: ticket1,
+        password: session_password.clone(),
+        vpn_mode: VpnMode::LocalOnly,
+        enable_audio_playback: false,
+        start_muted: false,
+        avatar_png: None,
+        secret_key: Some(friend_sk),
+        connect_timeout: Some(Duration::from_secs(6)),
+    })
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match viewer1.recv_event().await.unwrap() {
+                ViewerEvent::Connected { .. } => break,
+                ViewerEvent::Disconnected(r) => panic!("Viewer1 failed: {r}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let frame_deadline1 = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut got_frame1 = false;
+    while tokio::time::Instant::now() < frame_deadline1 {
+        if let Some(frame) = viewer1.latest_frame() {
+            if frame.width > 0 && frame.height > 0 && !frame.rgba.is_empty() {
+                got_frame1 = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(got_frame1, "Expected decoded frame before host stopped");
+
+    // Host stops stream -> viewer must receive a non-auth Disconnected event
+    host1.stop().await;
+    let disconnect_reason = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Some(ViewerEvent::Disconnected(reason)) = viewer1.recv_event().await {
+                break reason;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !disconnect_reason.to_lowercase().contains("acesso negado"),
+        "Expected host-stop disconnect reason, got: {disconnect_reason}"
+    );
+    viewer1.stop().await;
+
+    // Host restarts stream with the same Ed25519 identity and session token
+    let mut host2 = HostSession::start(HostConfig {
+        peer_name: "ReconnectHost".to_string(),
+        room_name: "ReconnectHost".to_string(),
+        password: session_password.clone(),
+        capture_target: CaptureTarget::Monitor(0),
+        profile,
+        force_backend: None,
+        use_test_pattern: true,
+        vpn_mode: VpnMode::LocalOnly,
+        enable_lan_beacon: false,
+        inject_test_audio: false,
+        secret_key: Some(host_sk),
+        allowed_friend_keys: Some(allowed),
+        avatar_png: None,
+    })
+    .await
+    .unwrap();
+
+    let ticket2 = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match host2.recv_event().await.unwrap() {
+                HostEvent::RoomReady { ticket, .. } => break ticket,
+                HostEvent::Error(e) => panic!("Host2 error: {e}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut viewer2 = ViewerSession::connect(ViewerConfig {
+        peer_name: "ReconnectFriend".to_string(),
+        ticket: ticket2,
+        password: session_password,
+        vpn_mode: VpnMode::LocalOnly,
+        enable_audio_playback: false,
+        start_muted: false,
+        avatar_png: None,
+        secret_key: Some(friend_sk),
+        connect_timeout: Some(Duration::from_secs(6)),
+    })
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match viewer2.recv_event().await.unwrap() {
+                ViewerEvent::Connected { .. } => break,
+                ViewerEvent::Disconnected(r) => panic!("Viewer2 reconnect failed: {r}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let frame_deadline2 = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut got_frame2 = false;
+    while tokio::time::Instant::now() < frame_deadline2 {
+        if let Some(frame) = viewer2.latest_frame() {
+            if frame.width > 0 && frame.height > 0 && !frame.rgba.is_empty() {
+                got_frame2 = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(got_frame2, "Expected decoded frame after host restarted");
+
+    viewer2.stop().await;
+    host2.stop().await;
 }

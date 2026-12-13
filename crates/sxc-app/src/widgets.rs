@@ -3,7 +3,9 @@ use sxc_core::account::initials_for_name;
 use sxc_core::protocol::PeerSummary;
 
 use crate::avatar::AvatarTextureCache;
-use crate::brand::{lerp_color, paint_brand_logo, with_alpha, Theme, LIVE_GREEN};
+use crate::brand::{
+    lerp_color, paint_brand_logo, with_alpha, Theme, CONNECTING_YELLOW, LIVE_GREEN,
+};
 use crate::motion::{Spring, ToastKind, ToastState};
 
 /// Minimalist monochrome card with clean hairline border and subtle 1px specular top edge.
@@ -664,6 +666,13 @@ pub enum BrowserTabAction {
     Close,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserTabStatus {
+    Live,
+    Connecting,
+    Offline,
+}
+
 /// Chrome/Safari-style browser tab pill for each watched friend stream:
 /// circular profile avatar + nickname + integrated hoverable `X` close button.
 #[allow(clippy::too_many_arguments)]
@@ -675,7 +684,7 @@ pub fn browser_stream_tab(
     avatar_png: Option<&[u8]>,
     avatar_cache: &mut AvatarTextureCache,
     selected: bool,
-    is_online: bool,
+    status: BrowserTabStatus,
     time: f64,
     theme: &Theme,
 ) -> BrowserTabAction {
@@ -730,11 +739,18 @@ pub fn browser_stream_tab(
 
     let dot_pos = Pos2::new(av_rect.right() - 2.0, av_rect.bottom() - 2.0);
     painter.circle_filled(dot_pos, 4.0, bg);
-    if is_online {
-        let breath = ((time * 3.5).sin() * 0.5 + 0.5) as f32;
-        painter.circle_filled(dot_pos, 2.4 + breath * 0.6, LIVE_GREEN);
-    } else {
-        painter.circle_filled(dot_pos, 2.6, theme.text_muted);
+    match status {
+        BrowserTabStatus::Live => {
+            let breath = ((time * 3.5).sin() * 0.5 + 0.5) as f32;
+            painter.circle_filled(dot_pos, 2.4 + breath * 0.6, LIVE_GREEN);
+        }
+        BrowserTabStatus::Connecting => {
+            let breath = ((time * 3.5).sin() * 0.5 + 0.5) as f32;
+            painter.circle_filled(dot_pos, 2.4 + breath * 0.6, CONNECTING_YELLOW);
+        }
+        BrowserTabStatus::Offline => {
+            painter.circle_filled(dot_pos, 2.6, theme.text_muted);
+        }
     }
 
     painter.galley(

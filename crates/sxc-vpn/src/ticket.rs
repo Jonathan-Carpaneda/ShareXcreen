@@ -36,6 +36,17 @@ impl RoomTicket {
         }
         Ok(ticket)
     }
+
+    /// Returns a copy stripped of stale direct IP:port addresses, keeping only the host's
+    /// Ed25519 `EndpointId` so Iroh N0 discovery resolves fresh relay/direct addresses after a host restart.
+    pub fn without_stale_addrs(&self) -> Self {
+        Self {
+            room_name: self.room_name.clone(),
+            host_name: self.host_name.clone(),
+            endpoint_addr: EndpointAddr::new(self.endpoint_addr.id),
+            requires_password: self.requires_password,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -63,5 +74,26 @@ mod tests {
 
         assert!(RoomTicket::decode("http://invalid").is_err());
         assert!(RoomTicket::decode("sxc://!!!not-base64!!!").is_err());
+    }
+
+    #[test]
+    fn without_stale_addrs_strips_ip_addrs_and_keeps_endpoint_id() {
+        let secret = SecretKey::generate();
+        let socket: std::net::SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        let addr = EndpointAddr::new(secret.public()).with_ip_addr(socket);
+        let ticket = RoomTicket {
+            room_name: "Sala-Teste".to_string(),
+            host_name: "Host-PC".to_string(),
+            endpoint_addr: addr,
+            requires_password: true,
+        };
+        assert_eq!(ticket.endpoint_addr.ip_addrs().count(), 1);
+
+        let stripped = ticket.without_stale_addrs();
+        assert_eq!(stripped.endpoint_addr.id, secret.public());
+        assert_eq!(stripped.endpoint_addr.ip_addrs().count(), 0);
+        assert_eq!(stripped.room_name, "Sala-Teste");
+        assert_eq!(stripped.host_name, "Host-PC");
+        assert!(stripped.requires_password);
     }
 }
