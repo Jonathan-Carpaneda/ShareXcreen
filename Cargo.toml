@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sxc-core",
+    "crates/sxc-codec",
+    "crates/sxc-capture",
+    "crates/sxc-audio",
+    "crates/sxc-vpn",
+    "crates/sxc-session",
+    "crates/sxc-app",
+    "crates/sxc-installer",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "1"
+bytes = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+blake3 = "1"
+base64 = "0.22"
+rand = "0.8"
+iroh = "1.7"
+windows = "0.61"
+windows-core = "0.61"
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+clap = { version = "4", features = ["derive"] }
+
+sxc-core = { path = "crates/sxc-core" }
+sxc-codec = { path = "crates/sxc-codec" }
+sxc-capture = { path = "crates/sxc-capture" }
+sxc-audio = { path = "crates/sxc-audio" }
+sxc-vpn = { path = "crates/sxc-vpn" }
+sxc-session = { path = "crates/sxc-session" }

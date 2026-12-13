@@ -1,0 +1,16 @@
+[package]
+name = "sxc-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+iroh.workspace = true
+sxc-audio.workspace = true
+sxc-capture.workspace = true
+sxc-codec.workspace = true
+sxc-core.workspace = true
+sxc-vpn.workspace = true
+tokio.workspace = true
+tracing.workspace = true
