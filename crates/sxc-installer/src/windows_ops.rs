@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, RPC_E_CHANGED_MODE};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
@@ -28,6 +29,101 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const DEFAULT_REPO_URL: &str = "https://github.com/Jonathan-Carpaneda/ShareXcreen";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const TEMP_BUILD_REQUIRED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const RECOMMENDED_FREE_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+pub const FINAL_INSTALLED_SIZE_MB: u64 = 45;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpaceInfo {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl DiskSpaceInfo {
+    pub fn has_enough_for_install(&self) -> bool {
+        self.available_bytes >= TEMP_BUILD_REQUIRED_BYTES
+    }
+
+    pub fn is_tight_for_install(&self) -> bool {
+        self.available_bytes >= TEMP_BUILD_REQUIRED_BYTES
+            && self.available_bytes < RECOMMENDED_FREE_BYTES
+    }
+
+    pub fn used_fraction(&self) -> f32 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        let used = self.total_bytes.saturating_sub(self.available_bytes);
+        (used as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+fn existing_ancestor_for_disk_query(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    for anc in path.ancestors() {
+        if anc.exists() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        let root = PathBuf::from(format!("{}\\", prefix.as_os_str().to_string_lossy()));
+        if root.exists() {
+            return Some(root);
+        }
+    }
+    None
+}
+
+pub fn query_disk_space(path: &Path) -> Option<DiskSpaceInfo> {
+    let target = existing_ancestor_for_disk_query(path)?;
+    let wide = to_wide_null(&target);
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut avail as *mut u64),
+            Some(&mut total as *mut u64),
+            Some(&mut total_free as *mut u64),
+        )
+        .ok()?;
+    }
+    Some(DiskSpaceInfo {
+        available_bytes: avail,
+        total_bytes: total,
+    })
+}
+
+pub fn drive_label(path: &Path) -> String {
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        let s = prefix.as_os_str().to_string_lossy();
+        let bytes = s.as_bytes();
+        if bytes.len() == 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            return format!("Disco {}", s.to_ascii_uppercase());
+        }
+        if !s.is_empty() {
+            return s.into_owned();
+        }
+    }
+    "Disco selecionado".to_string()
+}
+
+pub fn format_storage_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let val = bytes as f64;
+    if val >= TB {
+        format!("{:.2} TB", val / TB)
+    } else if val >= GB {
+        format!("{:.1} GB", val / GB)
+    } else {
+        format!("{:.0} MB", val / MB)
+    }
+}
 
 const UNINSTALL_REG_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ShareXcreen";
@@ -507,5 +603,29 @@ mod tests {
         assert!(!dst.with_extension("exe.old").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_storage_size_formats_mb_gb_tb() {
+        assert_eq!(format_storage_size(45 * 1024 * 1024), "45 MB");
+        assert_eq!(format_storage_size(4 * 1024 * 1024 * 1024), "4.0 GB");
+        assert_eq!(format_storage_size(2 * 1024 * 1024 * 1024 * 1024), "2.00 TB");
+    }
+
+    #[test]
+    fn drive_label_extracts_windows_drive() {
+        assert_eq!(drive_label(Path::new(r"c:\ShareXcreen")), "Disco C:");
+        assert_eq!(drive_label(Path::new(r"D:\Games\ShareXcreen")), "Disco D:");
+        assert_eq!(drive_label(Path::new("relative_folder")), "Disco selecionado");
+    }
+
+    #[test]
+    fn query_disk_space_works_for_existing_and_nonexistent_nested_path() {
+        let nested = std::env::temp_dir()
+            .join("sxc_nonexistent_sub")
+            .join("deep");
+        let info = query_disk_space(&nested).expect("query_disk_space should resolve ancestor");
+        assert!(info.total_bytes > 0);
+        assert!(info.available_bytes <= info.total_bytes);
     }
 }

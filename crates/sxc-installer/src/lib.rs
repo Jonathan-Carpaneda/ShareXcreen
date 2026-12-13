@@ -8,16 +8,18 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::brand::{
-    apply_theme_visuals, generate_app_icon, glass_card, hero_action_button, install_windows_fonts,
-    ios_toggle, lerp_color, paint_brand_logo, status_pill_colored, theme_toggle_button, with_alpha,
-    Spring, Theme, CONNECTING_YELLOW, LIVE_GREEN,
+    apply_theme_visuals, generate_app_icon, glass_card, hero_action_button,
+    hero_action_button_enabled, install_windows_fonts, ios_toggle, lerp_color, paint_brand_logo,
+    status_pill_colored, theme_toggle_button, with_alpha, Spring, Theme, CONNECTING_YELLOW,
+    LIVE_GREEN,
 };
 use crate::windows_ops::{
-    default_install_dir, has_git, pick_folder_dialog, resolve_cargo_path, uninstall_sharexcreen,
-    APP_VERSION, CREATE_NO_WINDOW, DEFAULT_REPO_URL,
+    default_install_dir, drive_label, format_storage_size, has_git, pick_folder_dialog,
+    query_disk_space, resolve_cargo_path, uninstall_sharexcreen, DiskSpaceInfo, APP_VERSION,
+    CREATE_NO_WINDOW, DEFAULT_REPO_URL, FINAL_INSTALLED_SIZE_MB, TEMP_BUILD_REQUIRED_BYTES,
 };
 use crate::worker::{spawn_install_worker, InstallEvent, InstallOptions, InstallStage};
 
@@ -144,8 +146,8 @@ pub fn run_launcher(default_mode: LaunchMode) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(generate_app_icon())
-            .with_inner_size([760.0, 560.0])
-            .with_min_inner_size([680.0, 500.0])
+            .with_inner_size([760.0, 620.0])
+            .with_min_inner_size([680.0, 560.0])
             .with_resizable(true)
             .with_title(window_title),
         ..Default::default()
@@ -179,6 +181,9 @@ struct InstallerApp {
 
     // Options
     install_dir_str: String,
+    cached_disk_path: String,
+    cached_disk_info: Option<DiskSpaceInfo>,
+    last_disk_check: Instant,
     create_desktop_shortcut: bool,
     create_start_menu_shortcut: bool,
     register_windows_uninstall: bool,
@@ -234,6 +239,9 @@ impl InstallerApp {
             LaunchMode::Install | LaunchMode::Auto => WizardPage::Welcome,
         };
 
+        let initial_dir_str = install_dir.to_string_lossy().into_owned();
+        let initial_disk_info = query_disk_space(&install_dir);
+
         Self {
             page: initial_page,
             page_direction: 1.0,
@@ -244,7 +252,10 @@ impl InstallerApp {
             is_light_theme: false,
             theme_visuals_dirty: true,
 
-            install_dir_str: install_dir.to_string_lossy().into_owned(),
+            install_dir_str: initial_dir_str.clone(),
+            cached_disk_path: initial_dir_str,
+            cached_disk_info: initial_disk_info,
+            last_disk_check: Instant::now(),
             create_desktop_shortcut: true,
             create_start_menu_shortcut: true,
             register_windows_uninstall: true,
@@ -276,6 +287,21 @@ impl InstallerApp {
             autostart_toggle_spring: Spring::snappy(0.0),
             rust_toggle_spring: Spring::snappy(1.0),
             clean_toggle_spring: Spring::snappy(1.0),
+        }
+    }
+
+    fn refresh_disk_space_if_needed(&mut self) {
+        if self.install_dir_str != self.cached_disk_path
+            || self.last_disk_check.elapsed() >= Duration::from_secs(2)
+        {
+            self.cached_disk_path = self.install_dir_str.clone();
+            let trimmed = self.install_dir_str.trim();
+            self.cached_disk_info = if trimmed.is_empty() {
+                None
+            } else {
+                query_disk_space(Path::new(trimmed))
+            };
+            self.last_disk_check = Instant::now();
         }
     }
 
@@ -507,6 +533,10 @@ impl InstallerApp {
                     "Hardware GPU + Áudio Isolado",
                     "NVIDIA NVENC / AMD AMF, HDR → SDR automático e proteção anti-eco para Discord.",
                 ),
+                (
+                    "Leve no Disco (~45 MB final)",
+                    "Usa ~4.0 GB temporários durante a compilação (apagados automaticamente ao concluir).",
+                ),
             ];
             for (title, desc) in highlights {
                 ui.horizontal(|ui| {
@@ -562,6 +592,8 @@ impl InstallerApp {
     }
 
     fn render_options_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, theme: &Theme) {
+        self.refresh_disk_space_if_needed();
+
         glass_card(ui, theme, false, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
@@ -588,9 +620,163 @@ impl InstallerApp {
                     if let Some(chosen) = pick_folder_dialog() {
                         self.install_dir_str =
                             chosen.join("ShareXcreen").to_string_lossy().into_owned();
+                        self.last_disk_check = Instant::now() - Duration::from_secs(10);
+                        self.refresh_disk_space_if_needed();
                     }
                 }
             });
+
+            ui.add_space(10.0);
+            let danger_col = Color32::from_rgb(242, 95, 92);
+            let is_insufficient = self
+                .cached_disk_info
+                .is_some_and(|d| !d.has_enough_for_install());
+            let is_tight = self
+                .cached_disk_info
+                .is_some_and(|d| d.is_tight_for_install());
+            let is_missing = self.cached_disk_info.is_none();
+            let (dot_col, frame_stroke) = if is_insufficient {
+                (danger_col, Stroke::new(1.0_f32, with_alpha(danger_col, 140)))
+            } else if is_tight || is_missing {
+                (
+                    CONNECTING_YELLOW,
+                    Stroke::new(1.0_f32, with_alpha(CONNECTING_YELLOW, 120)),
+                )
+            } else {
+                (LIVE_GREEN, Stroke::new(1.0_f32, theme.border))
+            };
+
+            egui::Frame::NONE
+                .fill(theme.well)
+                .stroke(frame_stroke)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let drive = drive_label(Path::new(self.install_dir_str.trim()));
+
+                    ui.horizontal(|ui| {
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(dot_r.center(), 4.0, dot_col);
+                        ui.label(
+                            egui::RichText::new(format!("Espaço em {drive}"))
+                                .size(12.5)
+                                .strong()
+                                .color(theme.text_primary),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(disk) = self.cached_disk_info {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "de {}",
+                                        format_storage_size(disk.total_bytes)
+                                    ))
+                                    .size(11.5)
+                                    .color(theme.text_muted),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} livres",
+                                        format_storage_size(disk.available_bytes)
+                                    ))
+                                    .size(12.5)
+                                    .monospace()
+                                    .strong()
+                                    .color(dot_col),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Unidade não encontrada")
+                                        .size(11.5)
+                                        .color(CONNECTING_YELLOW),
+                                );
+                            }
+                        });
+                    });
+
+                    if let Some(disk) = self.cached_disk_info {
+                        ui.add_space(5.0);
+                        let desired = Vec2::new(ui.available_width().max(120.0), 5.0);
+                        let (bar_rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+                        let p = ui.painter_at(bar_rect);
+                        p.rect_filled(bar_rect, CornerRadius::same(3), theme.surface_elevated);
+                        let used_w = (bar_rect.width() * disk.used_fraction())
+                            .clamp(0.0, bar_rect.width());
+                        if used_w > 1.0 {
+                            let used_rect = Rect::from_min_size(
+                                bar_rect.min,
+                                Vec2::new(used_w, bar_rect.height()),
+                            );
+                            let fill_col = if is_insufficient {
+                                with_alpha(danger_col, 190)
+                            } else {
+                                theme.border_strong
+                            };
+                            p.rect_filled(used_rect, CornerRadius::same(3), fill_col);
+                        }
+                        p.rect_stroke(
+                            bar_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0_f32, theme.border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    if self.clean_build_cache {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Temporário na instalação: ~{}  •  App instalado: ~{} MB",
+                                format_storage_size(TEMP_BUILD_REQUIRED_BYTES),
+                                FINAL_INSTALLED_SIZE_MB
+                            ))
+                            .size(11.5)
+                            .color(theme.text_secondary),
+                        );
+                        if !is_insufficient {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Os ~4.0 GB temporários são removidos automaticamente ao terminar.",
+                                )
+                                .size(11.0)
+                                .color(theme.text_muted),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Necessário na instalação: ~{}  •  App + cache mantido: ~{}",
+                                format_storage_size(TEMP_BUILD_REQUIRED_BYTES),
+                                format_storage_size(TEMP_BUILD_REQUIRED_BYTES)
+                            ))
+                            .size(11.5)
+                            .color(theme.text_secondary),
+                        );
+                    }
+
+                    if is_insufficient {
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Espaço insuficiente neste disco! Libere pelo menos 4.0 GB temporários ou clique em 'Alterar...' para escolher outro disco.",
+                            )
+                            .size(11.5)
+                            .strong()
+                            .color(danger_col),
+                        );
+                    } else if is_tight {
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Espaço justo — recomendável ter ao menos 6.0 GB livres para maior folga durante o build.",
+                            )
+                            .size(11.0)
+                            .color(CONNECTING_YELLOW),
+                        );
+                    }
+                });
 
             ui.add_space(12.0);
             ui.separator();
@@ -669,11 +855,19 @@ impl InstallerApp {
             ) {
                 self.switch_page(WizardPage::Welcome);
             }
-            if hero_action_button(
+            let can_install = self
+                .cached_disk_info
+                .is_none_or(|d| d.has_enough_for_install());
+            if hero_action_button_enabled(
                 &mut cols[1],
                 "opt_install",
-                "Baixar e Instalar",
-                false,
+                if can_install {
+                    "Baixar e Instalar"
+                } else {
+                    "Espaço Insuficiente"
+                },
+                !can_install,
+                can_install,
                 &mut self.cta_spring,
                 theme,
             ) {

@@ -8,10 +8,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use crate::windows_ops::{
-    cargo_bin_dir, create_shortcut, desktop_shortcut_path, force_kill_sharexcreen_processes,
-    github_zip_url, has_git, read_workspace_version_from_cargo_toml, register_uninstall_entry,
+    cargo_bin_dir, create_shortcut, desktop_shortcut_path, drive_label,
+    force_kill_sharexcreen_processes, format_storage_size, github_zip_url, has_git,
+    query_disk_space, read_workspace_version_from_cargo_toml, register_uninstall_entry,
     replace_binary_safe, request_running_sharexcreen_exit, resolve_cargo_path, set_autostart,
     start_menu_shortcut_path, wait_for_process_exit, APP_VERSION, CREATE_NO_WINDOW,
+    FINAL_INSTALLED_SIZE_MB, TEMP_BUILD_REQUIRED_BYTES,
 };
 
 #[derive(Debug, Clone)]
@@ -116,6 +118,29 @@ fn run_install(
             opts.install_dir.display()
         )
     })?;
+
+    if let Some(disk) = query_disk_space(&opts.install_dir) {
+        let drive = drive_label(&opts.install_dir);
+        emit(
+            tx,
+            ctx,
+            InstallEvent::Log(format!(
+                "Espaço disponível em {}: {} livres de {}",
+                drive,
+                format_storage_size(disk.available_bytes),
+                format_storage_size(disk.total_bytes)
+            )),
+        );
+        if !disk.has_enough_for_install() {
+            anyhow::bail!(
+                "Espaço insuficiente em {} ({} livres). São necessários pelo menos {} temporários para compilar o ShareXcreen (o app ocupa ~{} MB após instalado).",
+                drive,
+                format_storage_size(disk.available_bytes),
+                format_storage_size(TEMP_BUILD_REQUIRED_BYTES),
+                FINAL_INSTALLED_SIZE_MB
+            );
+        }
+    }
 
     // 1. Wait on closing app (if updating) & check/install Rust toolchain
     emit(tx, ctx, InstallEvent::Stage(InstallStage::CheckingTools));

@@ -384,19 +384,34 @@ pub fn glass_card<R>(
 
 pub fn hero_action_button(
     ui: &mut egui::Ui,
-    _id_salt: &str,
+    id_salt: &str,
     label: &str,
     danger: bool,
     press_spring: &mut Spring,
     theme: &Theme,
 ) -> bool {
+    hero_action_button_enabled(ui, id_salt, label, danger, true, press_spring, theme)
+}
+
+pub fn hero_action_button_enabled(
+    ui: &mut egui::Ui,
+    _id_salt: &str,
+    label: &str,
+    danger: bool,
+    enabled: bool,
+    press_spring: &mut Spring,
+    theme: &Theme,
+) -> bool {
     let desired = Vec2::new(ui.available_width().max(180.0), 42.0);
-    let (base_rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.hovered() {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (base_rect, resp) = ui.allocate_exact_size(desired, sense);
+    if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let target_scale = if resp.is_pointer_button_down_on() {
+    let target_scale = if !enabled {
+        1.0
+    } else if resp.is_pointer_button_down_on() {
         0.972
     } else if resp.hovered() {
         1.01
@@ -409,7 +424,9 @@ pub fn hero_action_button(
     let rect = Rect::from_center_size(base_rect.center(), base_rect.size() * scale);
     let painter = ui.painter();
 
-    let (fill, border, text_col) = if danger {
+    let (fill, border, text_col) = if !enabled {
+        (theme.surface_elevated, theme.border, theme.text_muted)
+    } else if danger {
         let danger_col = Color32::from_rgb(242, 95, 92);
         (
             with_alpha(danger_col, if resp.hovered() { 38 } else { 22 }),
@@ -440,7 +457,7 @@ pub fn hero_action_button(
         text_col,
     );
 
-    resp.clicked()
+    enabled && resp.clicked()
 }
 
 pub fn ios_toggle(
