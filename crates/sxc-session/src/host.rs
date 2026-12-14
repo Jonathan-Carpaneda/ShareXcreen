@@ -26,7 +26,7 @@ use sxc_core::protocol::{
 };
 use sxc_core::telemetry::{RateTracker, StreamStats};
 use sxc_vpn::lan::{LanBeacon, LanDiscovery, DEFAULT_LAN_PORT};
-use sxc_vpn::{connection_path, rtt_ms, VpnConfig, VpnMode, VpnNode};
+use sxc_vpn::{connection_path, rtt_ms, ConnectionPath, VpnConfig, VpnMode, VpnNode};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
 
@@ -125,6 +125,9 @@ struct ConnectedViewer {
     prev_viewer_dropped: u64,
     latest_viewer_dropped: u64,
     reported_rtt_ms: u32,
+    waiting_for_keyframe: AtomicBool,
+    last_kf_req_ms: AtomicU64,
+    max_write_stall_ms: Arc<AtomicU64>,
 }
 
 pub struct HostSession {
@@ -336,6 +339,7 @@ async fn run_host(
     let mut next_peer_id = 1u64;
 
     let mut stats_ticker = tokio::time::interval(Duration::from_millis(500));
+    let host_started_at = Instant::now();
     let mut rate_tracker = RateTracker::new(Duration::from_secs(2));
     let mut frames_sent: u64 = 0;
     let mut frames_dropped: u64 = 0;
@@ -397,6 +401,7 @@ async fn run_host(
                             viewer.latest_viewer_dropped = dropped_frames;
                             if let Some(new_tier) = viewer.tier_ctrl.set_preference(preference) {
                                 viewer.assigned_tier = new_tier;
+                                viewer.waiting_for_keyframe.store(true, Ordering::Relaxed);
                                 let prof_snap = active_profile.read().await.clone();
                                 let (w, h, fps) = tier_dimensions_and_fps(&prof_snap, new_tier);
                                 let ctrl = Arc::clone(&viewer.ctrl_send);
@@ -499,21 +504,27 @@ async fn run_host(
                     let conn = peer.connection.clone();
 
                     // Dedicated persistent ordered uni-streams for low-latency video and continuous audio
-                    let (v_tx, mut v_rx) = mpsc::channel::<EncodedChunk>(2);
+                    let (v_tx, mut v_rx) = mpsc::channel::<EncodedChunk>(6);
                     let (a_tx, mut a_rx) = mpsc::channel::<EncodedChunk>(32);
+                    let max_write_stall_ms = Arc::new(AtomicU64::new(0));
+                    let v_stall = Arc::clone(&max_write_stall_ms);
 
                     let conn_v = conn.clone();
                     let v_task = tokio::spawn(async move {
                         if let Ok(mut uni) = conn_v.open_uni().await {
+                            let _ = uni.set_priority(0);
                             if uni.write_all(&[STREAM_TAG_VIDEO]).await.is_err() {
                                 return;
                             }
                             while let Some((hdr, payload)) = v_rx.recv().await {
+                                let t0 = Instant::now();
                                 if uni.write_all(&hdr).await.is_err()
                                     || uni.write_all(&payload).await.is_err()
                                 {
                                     break;
                                 }
+                                let stall_ms = t0.elapsed().as_millis() as u64;
+                                v_stall.fetch_max(stall_ms, Ordering::Relaxed);
                             }
                             let _ = uni.finish();
                         }
@@ -522,6 +533,7 @@ async fn run_host(
                     let conn_a = conn.clone();
                     let a_task = tokio::spawn(async move {
                         if let Ok(mut uni) = conn_a.open_uni().await {
+                            let _ = uni.set_priority(50);
                             if uni.write_all(&[STREAM_TAG_AUDIO]).await.is_err() {
                                 return;
                             }
@@ -554,6 +566,9 @@ async fn run_host(
                             prev_viewer_dropped: 0,
                             latest_viewer_dropped: 0,
                             reported_rtt_ms: 0,
+                            waiting_for_keyframe: AtomicBool::new(true),
+                            last_kf_req_ms: AtomicU64::new(0),
+                            max_write_stall_ms,
                         },
                     );
                     broadcast_roster(&peers_clone).await;
@@ -616,17 +631,42 @@ async fn run_host(
 
                 let map = peers.read().await;
                 let mut dropped_any = false;
+                let now_ms = host_started_at.elapsed().as_millis() as u64;
                 for viewer in map.values() {
                     if viewer.assigned_tier != vmsg.tier {
                         continue;
                     }
-                    if viewer
+                    let waiting_kf = viewer.waiting_for_keyframe.load(Ordering::Relaxed);
+                    if waiting_kf && !vmsg.header.is_keyframe {
+                        continue;
+                    }
+                    match viewer
                         .video_tx
                         .try_send((Arc::clone(&hdr_arc), Arc::clone(&payload)))
-                        .is_err()
                     {
-                        viewer.dropped_frames.fetch_add(1, Ordering::Relaxed);
-                        dropped_any = true;
+                        Ok(()) => {
+                            if waiting_kf && vmsg.header.is_keyframe {
+                                viewer.waiting_for_keyframe.store(false, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            viewer.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            viewer.waiting_for_keyframe.store(true, Ordering::Relaxed);
+                            dropped_any = true;
+                            let prev_kf = viewer.last_kf_req_ms.load(Ordering::Relaxed);
+                            if now_ms.saturating_sub(prev_kf) >= 1_200 {
+                                viewer.last_kf_req_ms.store(now_ms, Ordering::Relaxed);
+                                match vmsg.tier {
+                                    StreamQualityTier::High => {
+                                        let _ = worker_cmd_tx.send(WorkerCommand::RequestKeyframe);
+                                    }
+                                    StreamQualityTier::Low => {
+                                        let _ =
+                                            worker_cmd_tx.send(WorkerCommand::RequestLowKeyframe);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if dropped_any {
@@ -675,9 +715,11 @@ async fn run_host(
                 let mut high_count = 0usize;
                 let mut high_drops = 0u64;
                 let mut high_max_rtt = 0u32;
+                let mut all_high_relay = true;
                 let mut low_count = 0usize;
                 let mut low_drops = 0u64;
                 let mut low_max_rtt = 0u32;
+                let mut all_low_relay = true;
                 let mut req_high_kf = false;
                 let mut req_low_kf = false;
                 let mut want_low_layer = false;
@@ -696,9 +738,23 @@ async fn run_host(
                         let drop_delta = host_delta.saturating_add(vw_delta);
                         let link_rtt = (rtt_ms(&viewer.connection).round() as u32)
                             .max(viewer.reported_rtt_ms);
+                        let is_relay =
+                            connection_path(&viewer.connection) == ConnectionPath::RelayEncrypted;
+                        let stall_ms = viewer.max_write_stall_ms.swap(0, Ordering::Relaxed);
+                        let stall_drops: u64 = if stall_ms >= 200 {
+                            2
+                        } else if stall_ms >= 120 {
+                            1
+                        } else {
+                            0
+                        };
 
-                        if let Some(new_tier) = viewer.tier_ctrl.observe(drop_delta, link_rtt) {
+                        if let Some(new_tier) = viewer
+                            .tier_ctrl
+                            .observe_with_link(drop_delta, link_rtt, stall_ms, is_relay)
+                        {
                             viewer.assigned_tier = new_tier;
+                            viewer.waiting_for_keyframe.store(true, Ordering::Relaxed);
                             let (w, h, tfps) = tier_dimensions_and_fps(&prof_snap, new_tier);
                             let ctrl = Arc::clone(&viewer.ctrl_send);
                             tokio::spawn(async move {
@@ -723,14 +779,16 @@ async fn run_host(
                         match viewer.assigned_tier {
                             StreamQualityTier::High => {
                                 high_count += 1;
-                                high_drops += drop_delta;
+                                high_drops += drop_delta + stall_drops;
                                 high_max_rtt = high_max_rtt.max(link_rtt);
+                                all_high_relay &= is_relay;
                             }
                             StreamQualityTier::Low => {
                                 want_low_layer = true;
                                 low_count += 1;
-                                low_drops += drop_delta;
+                                low_drops += drop_delta + stall_drops;
                                 low_max_rtt = low_max_rtt.max(link_rtt);
+                                all_low_relay &= is_relay;
                             }
                         }
                     }
@@ -745,6 +803,21 @@ async fn run_host(
                 }
                 if req_low_kf {
                     let _ = worker_cmd_tx.send(WorkerCommand::RequestLowKeyframe);
+                }
+
+                if let Some(capped_kbps) = abr.set_ceiling(if high_count > 0 && all_high_relay {
+                    Some(4_500)
+                } else {
+                    None
+                }) {
+                    let _ = worker_cmd_tx.send(WorkerCommand::SetBitrateKbps(capped_kbps));
+                }
+                if let Some(capped_low) = abr_low.set_ceiling(if low_count > 0 && all_low_relay {
+                    Some(1_600)
+                } else {
+                    None
+                }) {
+                    let _ = worker_cmd_tx.send(WorkerCommand::SetLowBitrateKbps(capped_low));
                 }
 
                 if let Some(new_kbps) = abr.observe(AbrObservation {

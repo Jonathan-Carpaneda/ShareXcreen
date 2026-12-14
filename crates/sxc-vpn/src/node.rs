@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use iroh::endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt};
 use iroh::{Endpoint, EndpointAddr};
 use rand::RngCore;
 use std::collections::HashSet;
@@ -101,6 +101,17 @@ pub fn derive_public_key_bytes(secret_key: &[u8; 32]) -> [u8; 32] {
     *iroh::SecretKey::from_bytes(secret_key).public().as_bytes()
 }
 
+/// Bounds QUIC flow-control windows so CGNAT/WAN relays cannot queue multi-second video bursts,
+/// while keeping enough in-flight window for smooth 40+ Mbps P2P streaming.
+fn streaming_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .send_window(512 * 1024)
+        .stream_receive_window(VarInt::from_u32(256 * 1024))
+        .receive_window(VarInt::from_u32(768 * 1024))
+        .keep_alive_interval(std::time::Duration::from_secs(3))
+        .build()
+}
+
 pub struct VpnNode {
     endpoint: Endpoint,
     virtual_ip: Ipv4Addr,
@@ -113,8 +124,9 @@ impl VpnNode {
     pub async fn bind(config: VpnConfig) -> Result<Self> {
         let endpoint = match config.mode {
             VpnMode::InternetAndLan => {
-                let mut builder =
-                    Endpoint::builder(presets::N0).alpns(vec![ALPN_SHAREXCREEN.to_vec()]);
+                let mut builder = Endpoint::builder(presets::N0)
+                    .alpns(vec![ALPN_SHAREXCREEN.to_vec()])
+                    .transport_config(streaming_transport_config());
                 if let Some(sk) = config.secret_key {
                     builder = builder.secret_key(iroh::SecretKey::from_bytes(&sk));
                 }
@@ -124,8 +136,9 @@ impl VpnNode {
                     .context("Failed to bind iroh N0 endpoint")?
             }
             VpnMode::LocalOnly => {
-                let mut builder =
-                    Endpoint::builder(presets::Minimal).alpns(vec![ALPN_SHAREXCREEN.to_vec()]);
+                let mut builder = Endpoint::builder(presets::Minimal)
+                    .alpns(vec![ALPN_SHAREXCREEN.to_vec()])
+                    .transport_config(streaming_transport_config());
                 if let Some(sk) = config.secret_key {
                     builder = builder.secret_key(iroh::SecretKey::from_bytes(&sk));
                 }
@@ -264,6 +277,7 @@ impl VpnNode {
             .open_bi()
             .await
             .context("Failed to open control bi-stream")?;
+        let _ = ctrl_send.set_priority(100);
 
         let mut nonce = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut nonce);
@@ -379,6 +393,7 @@ impl VpnNode {
             .accept_bi()
             .await
             .context("Failed to accept control bi-stream")?;
+        let _ = ctrl_send.set_priority(100);
 
         let challenge: ControlMessage = read_message(&mut ctrl_recv).await?;
         let ControlMessage::AuthChallenge {

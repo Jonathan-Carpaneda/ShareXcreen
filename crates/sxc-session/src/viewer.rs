@@ -254,7 +254,8 @@ async fn run_viewer(
 
     let _ = write_message(&mut ctrl_send, &ControlMessage::RequestKeyframe).await;
 
-    let (dec_tx, dec_rx) = std_mpsc::sync_channel::<EncodedVideoIn>(4);
+    let (dec_tx, dec_rx) = std_mpsc::sync_channel::<EncodedVideoIn>(8);
+    let (decoded_tick_tx, mut decoded_tick_rx) = mpsc::unbounded_channel::<()>();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_dec = Arc::clone(&stop_flag);
     let frames_decoded = Arc::new(AtomicU64::new(0));
@@ -263,7 +264,13 @@ async fn run_viewer(
     let dec_thread = std::thread::Builder::new()
         .name("sxc-viewer-decode".to_string())
         .spawn(move || {
-            run_video_decode_thread(dec_rx, latest_frame, frames_decoded_worker, stop_dec);
+            run_video_decode_thread(
+                dec_rx,
+                latest_frame,
+                frames_decoded_worker,
+                decoded_tick_tx,
+                stop_dec,
+            );
         })
         .context("Failed to spawn viewer decode thread")?;
 
@@ -297,6 +304,7 @@ async fn run_viewer(
     let mut last_kf_req = std::time::Instant::now();
     let mut current_tier = StreamQualityTier::High;
     let mut quality_pref = ViewerQualityPreference::Auto;
+    let mut waiting_for_keyframe = true;
     let mut disconnect_reason = String::from("Sessão encerrada.");
 
     // Cancel-safe control channel reader task (prevents select! from corrupting frame boundaries)
@@ -310,7 +318,7 @@ async fn run_viewer(
         let _ = ctrl_msg_tx.send(None);
     });
 
-    let (uni_video_tx, mut uni_video_rx) = mpsc::channel::<(VideoPacketHeader, Vec<u8>)>(4);
+    let (uni_video_tx, mut uni_video_rx) = mpsc::channel::<(VideoPacketHeader, Vec<u8>)>(16);
     let (uni_audio_bytes_tx, mut uni_audio_bytes_rx) = mpsc::unbounded_channel::<usize>();
 
     // Accept persistent ordered uni-streams from host (one stream for video, one for audio)
@@ -346,7 +354,9 @@ async fn run_viewer(
                                     if recv.read_exact(&mut payload).await.is_err() {
                                         break;
                                     }
-                                    let _ = vtx.try_send((hdr, payload));
+                                    if vtx.send((hdr, payload)).await.is_err() {
+                                        break;
+                                    }
                                 }
                             }
                             STREAM_TAG_AUDIO => {
@@ -437,6 +447,7 @@ async fn run_viewer(
                     }
                     Some(Some(ControlMessage::QualityTierChanged { tier, .. })) => {
                         current_tier = tier;
+                        waiting_for_keyframe = true;
                     }
                     Some(Some(ControlMessage::StopStream)) => {
                         disconnect_reason = "Host encerrou o compartilhamento.".to_string();
@@ -451,14 +462,36 @@ async fn run_viewer(
             }
 
             Some((hdr, payload)) = uni_video_rx.recv() => {
-                rate_tracker.record_frame(payload.len());
-                if dec_tx.try_send(EncodedVideoIn { header: hdr, payload }).is_err() {
+                // Track network byte throughput here; FPS is recorded once frames actually decode.
+                rate_tracker.record_audio(payload.len());
+                let is_kf = hdr.is_keyframe;
+                if waiting_for_keyframe && !is_kf {
                     frames_dropped += 1;
-                    if last_kf_req.elapsed() >= Duration::from_secs(1) {
+                    if last_kf_req.elapsed() >= Duration::from_millis(1_200) {
                         last_kf_req = std::time::Instant::now();
                         let _ = write_message(&mut ctrl_send, &ControlMessage::RequestKeyframe).await;
                     }
+                    continue;
                 }
+                match dec_tx.try_send(EncodedVideoIn { header: hdr, payload }) {
+                    Ok(()) => {
+                        if is_kf {
+                            waiting_for_keyframe = false;
+                        }
+                    }
+                    Err(_) => {
+                        frames_dropped += 1;
+                        waiting_for_keyframe = true;
+                        if last_kf_req.elapsed() >= Duration::from_millis(1_200) {
+                            last_kf_req = std::time::Instant::now();
+                            let _ = write_message(&mut ctrl_send, &ControlMessage::RequestKeyframe).await;
+                        }
+                    }
+                }
+            }
+
+            Some(()) = decoded_tick_rx.recv() => {
+                rate_tracker.record_frame(0);
             }
 
             Some(audio_len) = uni_audio_bytes_rx.recv() => {
@@ -542,6 +575,7 @@ fn run_video_decode_thread(
     rx: std_mpsc::Receiver<EncodedVideoIn>,
     latest_frame: Arc<Mutex<Option<ViewerFrame>>>,
     frames_decoded: Arc<AtomicU64>,
+    decoded_tick_tx: mpsc::UnboundedSender<()>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let mut decoder: Option<(CodecKind, u16, u16, VideoDecoder)> = None;
@@ -578,6 +612,7 @@ fn run_video_decode_thread(
                 for f in frames {
                     seq += 1;
                     frames_decoded.store(seq, Ordering::Relaxed);
+                    let _ = decoded_tick_tx.send(());
                     if let Ok(mut guard) = latest_frame.lock() {
                         *guard = Some(ViewerFrame {
                             seq,

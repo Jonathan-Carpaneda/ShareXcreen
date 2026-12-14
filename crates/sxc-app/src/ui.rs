@@ -3056,15 +3056,31 @@ impl ShareXcreenApp {
                     // Floating Compact Telemetry Pill
                     Self::floating_pill_frame(theme, hud_alpha).show(ui, |ui| {
                         let st = &self.viewer_tabs[idx].stats;
-                        ui.label(
-                            egui::RichText::new(format!(
+                        let path_tag = match st.transport_kind.as_str() {
+                            "LAN Direto" => "LAN",
+                            "P2P Direto" => "P2P",
+                            "Relay Criptografado" => "Relay",
+                            _ => "",
+                        };
+                        let text = if path_tag.is_empty() {
+                            format!(
                                 "{:.0} FPS • {:.1} Mbps • {:.0} ms",
                                 st.fps,
                                 st.bitrate_kbps / 1000.0,
                                 st.rtt_ms
-                            ))
-                            .size(11.5)
-                            .color(theme.text_secondary),
+                            )
+                        } else {
+                            format!(
+                                "{:.0} FPS • {:.1} Mbps • {:.0} ms • {path_tag}",
+                                st.fps,
+                                st.bitrate_kbps / 1000.0,
+                                st.rtt_ms
+                            )
+                        };
+                        ui.label(
+                            egui::RichText::new(text)
+                                .size(11.5)
+                                .color(theme.text_secondary),
                         )
                         .on_hover_text(&st.transport_kind);
                     });
