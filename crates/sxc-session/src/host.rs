@@ -332,7 +332,7 @@ async fn run_host(
         config.profile.adaptive_bitrate,
     );
     let mut abr_low = AdaptiveBitrateController::new(
-        config.profile.bitrate_kbps.clamp(800, 2_000),
+        config.profile.bitrate_kbps.clamp(800, 2_500),
         config.profile.adaptive_bitrate,
     );
     let mut low_layer_active = false;
@@ -353,7 +353,7 @@ async fn run_host(
                         *active_profile.write().await = new_prof.clone();
                         abr.reset(new_prof.bitrate_kbps, new_prof.adaptive_bitrate);
                         abr_low.reset(
-                            new_prof.bitrate_kbps.clamp(800, 2_000),
+                            new_prof.bitrate_kbps.clamp(800, 2_500),
                             new_prof.adaptive_bitrate,
                         );
                         let _ = worker_cmd_tx.send(WorkerCommand::UpdateProfile(new_prof.clone()));
@@ -504,7 +504,7 @@ async fn run_host(
                     let conn = peer.connection.clone();
 
                     // Dedicated persistent ordered uni-streams for low-latency video and continuous audio
-                    let (v_tx, mut v_rx) = mpsc::channel::<EncodedChunk>(6);
+                    let (v_tx, mut v_rx) = mpsc::channel::<EncodedChunk>(12);
                     let (a_tx, mut a_rx) = mpsc::channel::<EncodedChunk>(32);
                     let max_write_stall_ms = Arc::new(AtomicU64::new(0));
                     let v_stall = Arc::clone(&max_write_stall_ms);
@@ -654,7 +654,7 @@ async fn run_host(
                             viewer.waiting_for_keyframe.store(true, Ordering::Relaxed);
                             dropped_any = true;
                             let prev_kf = viewer.last_kf_req_ms.load(Ordering::Relaxed);
-                            if now_ms.saturating_sub(prev_kf) >= 1_200 {
+                            if now_ms.saturating_sub(prev_kf) >= 600 {
                                 viewer.last_kf_req_ms.store(now_ms, Ordering::Relaxed);
                                 match vmsg.tier {
                                     StreamQualityTier::High => {
@@ -741,9 +741,9 @@ async fn run_host(
                         let is_relay =
                             connection_path(&viewer.connection) == ConnectionPath::RelayEncrypted;
                         let stall_ms = viewer.max_write_stall_ms.swap(0, Ordering::Relaxed);
-                        let stall_drops: u64 = if stall_ms >= 200 {
+                        let stall_drops: u64 = if stall_ms >= 350 {
                             2
-                        } else if stall_ms >= 120 {
+                        } else if stall_ms >= 200 {
                             1
                         } else {
                             0
@@ -806,14 +806,14 @@ async fn run_host(
                 }
 
                 if let Some(capped_kbps) = abr.set_ceiling(if high_count > 0 && all_high_relay {
-                    Some(4_500)
+                    Some(6_500)
                 } else {
                     None
                 }) {
                     let _ = worker_cmd_tx.send(WorkerCommand::SetBitrateKbps(capped_kbps));
                 }
                 if let Some(capped_low) = abr_low.set_ceiling(if low_count > 0 && all_low_relay {
-                    Some(1_600)
+                    Some(2_500)
                 } else {
                     None
                 }) {
@@ -1151,7 +1151,7 @@ fn run_video_capture_encode_thread(
                                     fps: lfps,
                                     bitrate_kbps: lkbps,
                                     max_bitrate_kbps: lkbps,
-                                    keyframe_interval_secs: 1,
+                                    keyframe_interval_secs: 3,
                                     low_latency: true,
                                     rate_control: profile.rate_control,
                                     codec_pref: profile.codec,
@@ -1220,7 +1220,7 @@ fn run_video_capture_encode_thread(
                                         fps: lfps,
                                         bitrate_kbps: lkbps,
                                         max_bitrate_kbps: lkbps,
-                                        keyframe_interval_secs: 1,
+                                        keyframe_interval_secs: 3,
                                         low_latency: true,
                                         rate_control: profile.rate_control,
                                         codec_pref: profile.codec,
@@ -1277,7 +1277,7 @@ fn run_video_capture_encode_thread(
                                 fps: lfps,
                                 bitrate_kbps: lkbps,
                                 max_bitrate_kbps: lkbps,
-                                keyframe_interval_secs: 1,
+                                keyframe_interval_secs: 3,
                                 low_latency: true,
                                 rate_control: profile.rate_control,
                                 codec_pref: profile.codec,
@@ -1343,7 +1343,7 @@ fn run_video_capture_encode_thread(
                             low_frame_skip_counter += 1;
                             let stride = (profile.fps / (*lfps).max(1)).max(1) as u64;
                             if low_frame_skip_counter.is_multiple_of(stride) || force_low_kf {
-                                if last_low_kf_at.elapsed() >= Duration::from_secs(2) {
+                                if last_low_kf_at.elapsed() >= Duration::from_secs(3) {
                                     force_low_kf = true;
                                 }
                                 let low_src = encoder
@@ -1424,7 +1424,7 @@ fn run_video_capture_encode_thread(
                         low_frame_skip_counter += 1;
                         let stride = (profile.fps / (*lfps).max(1)).max(1) as u64;
                         if low_frame_skip_counter.is_multiple_of(stride) || force_low_kf {
-                            if last_low_kf_at.elapsed() >= Duration::from_secs(2) {
+                            if last_low_kf_at.elapsed() >= Duration::from_secs(3) {
                                 force_low_kf = true;
                             }
                             if let Ok(packets) = low_enc.encode_bgra(
@@ -1584,7 +1584,7 @@ fn compute_low_layer_params(enc_w: u32, enc_h: u32, profile: &SharingProfile) ->
     let lw = (((enc_w as f32) * scale) as u32 & !1).max(64);
     let lh = (((enc_h as f32) * scale) as u32 & !1).max(64);
     let lfps = profile.fps.clamp(15, 30);
-    let lkbps = profile.bitrate_kbps.clamp(800, 2_000);
+    let lkbps = profile.bitrate_kbps.clamp(800, 2_500);
     (lw, lh, lfps, lkbps)
 }
 

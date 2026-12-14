@@ -661,7 +661,7 @@ impl ShareXcreenApp {
             max_bitrate_kbps,
             rate_control: RateControlMode::Cbr,
             codec: VideoCodecPreference::H264,
-            keyframe_interval_secs: 1,
+            keyframe_interval_secs: 4,
             low_latency: true,
             adaptive_bitrate: true,
             audio: AudioConfig {

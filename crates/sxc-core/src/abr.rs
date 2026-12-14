@@ -24,6 +24,30 @@ pub struct AbrObservation {
     pub viewer_count: usize,
 }
 
+/// Tracks the minimum propagation RTT floor and returns queuing inflation above that baseline.
+fn observe_queuing_delay(baseline: &mut Option<u32>, drift_ticks: &mut u32, rtt_ms: u32) -> u32 {
+    if rtt_ms == 0 {
+        return 0;
+    }
+    let Some(base) = *baseline else {
+        *baseline = Some(rtt_ms);
+        *drift_ticks = 0;
+        return 0;
+    };
+    if rtt_ms <= base {
+        *baseline = Some(rtt_ms);
+        *drift_ticks = 0;
+        return 0;
+    }
+    *drift_ticks = drift_ticks.saturating_add(1);
+    if *drift_ticks >= 10 {
+        *drift_ticks = 0;
+        let step = ((rtt_ms - base) / 4).clamp(1, 5);
+        *baseline = Some(base.saturating_add(step));
+    }
+    rtt_ms.saturating_sub(baseline.unwrap_or(rtt_ms))
+}
+
 /// Adjusts video encoder target bitrate smoothly based on transport congestion.
 #[derive(Debug, Clone)]
 pub struct AdaptiveBitrateController {
@@ -34,6 +58,8 @@ pub struct AdaptiveBitrateController {
     current_bitrate_kbps: u32,
     healthy_ticks: u32,
     congested: bool,
+    baseline_rtt_ms: Option<u32>,
+    baseline_drift_ticks: u32,
 }
 
 impl AdaptiveBitrateController {
@@ -49,6 +75,8 @@ impl AdaptiveBitrateController {
             current_bitrate_kbps: max_kbps,
             healthy_ticks: 0,
             congested: false,
+            baseline_rtt_ms: None,
+            baseline_drift_ticks: 0,
         }
     }
 
@@ -91,9 +119,17 @@ impl AdaptiveBitrateController {
             return None;
         }
 
-        let very_severe = obs.max_rtt_ms >= 400 || obs.dropped_frames_delta >= 4;
-        let severe_congestion = obs.dropped_frames_delta >= 2 || obs.max_rtt_ms >= 250;
-        let mild_congestion = obs.dropped_frames_delta > 0 || obs.max_rtt_ms >= 150;
+        let queuing_delay_ms = observe_queuing_delay(
+            &mut self.baseline_rtt_ms,
+            &mut self.baseline_drift_ticks,
+            obs.max_rtt_ms,
+        );
+        let very_severe =
+            obs.dropped_frames_delta >= 4 || queuing_delay_ms >= 250 || obs.max_rtt_ms >= 1_000;
+        let severe_congestion =
+            obs.dropped_frames_delta >= 2 || queuing_delay_ms >= 140 || obs.max_rtt_ms >= 750;
+        let mild_congestion =
+            obs.dropped_frames_delta > 0 || queuing_delay_ms >= 65 || obs.max_rtt_ms >= 550;
 
         let previous = self.current_bitrate_kbps;
 
@@ -147,6 +183,8 @@ pub struct ViewerTierController {
     current_tier: StreamQualityTier,
     congested_ticks: u32,
     healthy_ticks: u32,
+    baseline_rtt_ms: Option<u32>,
+    baseline_drift_ticks: u32,
 }
 
 impl Default for ViewerTierController {
@@ -162,6 +200,8 @@ impl ViewerTierController {
             current_tier: StreamQualityTier::High,
             congested_ticks: 0,
             healthy_ticks: 0,
+            baseline_rtt_ms: None,
+            baseline_drift_ticks: 0,
         }
     }
 
@@ -210,14 +250,37 @@ impl ViewerTierController {
             ViewerQualityPreference::Auto => {}
         }
 
-        let congested = dropped_delta >= 2
-            || rtt_ms >= 180
-            || write_stall_ms >= 150
-            || (is_relay && (rtt_ms >= 140 || write_stall_ms >= 110 || dropped_delta >= 1));
-        let severe = dropped_delta >= 5
-            || rtt_ms >= 320
-            || write_stall_ms >= 280
-            || (is_relay && (rtt_ms >= 240 || write_stall_ms >= 180 || dropped_delta >= 2));
+        let queuing_delay_ms =
+            observe_queuing_delay(&mut self.baseline_rtt_ms, &mut self.baseline_drift_ticks, rtt_ms);
+
+        let (congested, severe, healthy_for_upgrade) = if is_relay {
+            (
+                dropped_delta >= 2
+                    || queuing_delay_ms >= 90
+                    || rtt_ms >= 650
+                    || write_stall_ms >= 220,
+                dropped_delta >= 5
+                    || queuing_delay_ms >= 180
+                    || rtt_ms >= 900
+                    || write_stall_ms >= 380,
+                dropped_delta == 0
+                    && write_stall_ms < 80
+                    && queuing_delay_ms < 45
+                    && rtt_ms < 500,
+            )
+        } else {
+            (
+                dropped_delta >= 2
+                    || rtt_ms >= 180
+                    || queuing_delay_ms >= 85
+                    || write_stall_ms >= 180,
+                dropped_delta >= 5
+                    || rtt_ms >= 320
+                    || queuing_delay_ms >= 180
+                    || write_stall_ms >= 320,
+                dropped_delta == 0 && write_stall_ms < 60 && rtt_ms < 120,
+            )
+        };
 
         if congested {
             self.healthy_ticks = 0;
@@ -228,9 +291,6 @@ impl ViewerTierController {
             }
         } else {
             self.congested_ticks = 0;
-            let healthy_for_upgrade = dropped_delta == 0
-                && write_stall_ms < 50
-                && if is_relay { rtt_ms < 80 } else { rtt_ms < 120 };
             if self.current_tier == StreamQualityTier::Low && healthy_for_upgrade {
                 self.healthy_ticks = self.healthy_ticks.saturating_add(1);
                 if self.healthy_ticks >= 12 {
@@ -394,26 +454,50 @@ mod tests {
     #[test]
     fn viewer_tier_controller_downgrades_fast_on_relay_and_avoids_flapping() {
         let mut ctrl = ViewerTierController::new();
-        // Even a single relay write stall >= 180ms drops viewer to Eco 720p immediately
+        // Severe relay write stall (>= 380 ms) drops viewer to Eco 720p immediately
         assert_eq!(
-            ctrl.observe_with_link(0, 95, 190, true),
+            ctrl.observe_with_link(0, 290, 390, true),
             Some(StreamQualityTier::Low)
         );
         assert_eq!(ctrl.tier(), StreamQualityTier::Low);
 
-        // Typical 95ms relay RTT must stay on Low instead of flapping back to High
+        // Elevated queuing delay (+55 ms above 290 ms baseline) prevents premature bounce back to High
         for _ in 0..15 {
-            assert_eq!(ctrl.observe_with_link(0, 95, 10, true), None);
+            assert_eq!(ctrl.observe_with_link(0, 345, 10, true), None);
         }
         assert_eq!(ctrl.tier(), StreamQualityTier::Low);
 
-        // Only consistently clean <80ms relay (or P2P) recovers after 12 ticks
+        // Clean baseline relay (~285 ms, no queue inflation, low write stall) recovers after 12 ticks
         for _ in 0..11 {
-            assert_eq!(ctrl.observe_with_link(0, 45, 5, true), None);
+            assert_eq!(ctrl.observe_with_link(0, 285, 5, true), None);
         }
         assert_eq!(
-            ctrl.observe_with_link(0, 45, 5, true),
+            ctrl.observe_with_link(0, 285, 5, true),
             Some(StreamQualityTier::High)
         );
+    }
+
+    #[test]
+    fn abr_and_tier_stay_sharp_on_stable_300ms_relay() {
+        let mut abr = AdaptiveBitrateController::new(12_000, true);
+        assert_eq!(abr.set_ceiling(Some(6_500)), Some(6_500));
+        let mut ctrl = ViewerTierController::new();
+
+        for i in 0..24 {
+            let rtt = 290 + (i % 4) * 5; // Stable 290-305 ms cross-continent relay RTT
+            assert_eq!(
+                abr.observe(AbrObservation {
+                    dropped_frames_delta: 0,
+                    max_rtt_ms: rtt,
+                    viewer_count: 1,
+                }),
+                None
+            );
+            assert_eq!(ctrl.observe_with_link(0, rtt, 12, true), None);
+        }
+
+        assert_eq!(abr.state().target_bitrate_kbps, 6_500);
+        assert!(!abr.state().congested);
+        assert_eq!(ctrl.tier(), StreamQualityTier::High);
     }
 }

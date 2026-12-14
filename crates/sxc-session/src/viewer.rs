@@ -467,7 +467,7 @@ async fn run_viewer(
                 let is_kf = hdr.is_keyframe;
                 if waiting_for_keyframe && !is_kf {
                     frames_dropped += 1;
-                    if last_kf_req.elapsed() >= Duration::from_millis(1_200) {
+                    if last_kf_req.elapsed() >= Duration::from_millis(600) {
                         last_kf_req = std::time::Instant::now();
                         let _ = write_message(&mut ctrl_send, &ControlMessage::RequestKeyframe).await;
                     }
@@ -482,7 +482,7 @@ async fn run_viewer(
                     Err(_) => {
                         frames_dropped += 1;
                         waiting_for_keyframe = true;
-                        if last_kf_req.elapsed() >= Duration::from_millis(1_200) {
+                        if last_kf_req.elapsed() >= Duration::from_millis(600) {
                             last_kf_req = std::time::Instant::now();
                             let _ = write_message(&mut ctrl_send, &ControlMessage::RequestKeyframe).await;
                         }

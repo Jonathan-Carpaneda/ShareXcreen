@@ -102,12 +102,12 @@ pub fn derive_public_key_bytes(secret_key: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Bounds QUIC flow-control windows so CGNAT/WAN relays cannot queue multi-second video bursts,
-/// while keeping enough in-flight window for smooth 40+ Mbps P2P streaming.
+/// while providing enough BDP headroom (384 KiB/stream ≈ 10+ Mbps even at 300 ms relay RTT).
 fn streaming_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
-        .send_window(512 * 1024)
-        .stream_receive_window(VarInt::from_u32(256 * 1024))
-        .receive_window(VarInt::from_u32(768 * 1024))
+        .send_window(768 * 1024)
+        .stream_receive_window(VarInt::from_u32(384 * 1024))
+        .receive_window(VarInt::from_u32(1024 * 1024))
         .keep_alive_interval(std::time::Duration::from_secs(3))
         .build()
 }
